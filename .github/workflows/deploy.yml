@@ -1,0 +1,89 @@
+name: Deploy
+
+# Деплой только через git: push в main → тесты → образ → сервер.
+# Образ передаётся по SSH (docker save | docker load), поэтому серверу не нужен доступ к реестру и proxy.golang.org.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+    steps:
+      - name: Проверка секретов
+        id: secrets
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ]; then
+            echo "::warning::Секреты DEPLOY_HOST / DEPLOY_USER / DEPLOY_SSH_KEY не заданы — деплой пропущен."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.secrets.outputs.ready == 'true'
+      - uses: actions/setup-go@v5
+        if: steps.secrets.outputs.ready == 'true'
+        with:
+          # Последний патч 1.27: в нём исправления уязвимостей стандартной библиотеки (govulncheck).
+          go-version: "1.27.x"
+          check-latest: true
+      - name: Модульные тесты
+        if: steps.secrets.outputs.ready == 'true'
+        run: go test -count=1 ./internal/domain/
+      - name: Образ
+        if: steps.secrets.outputs.ready == 'true'
+        run: docker build -t "lanwash-backend:${GITHUB_SHA}" .
+      - name: SSH
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          if [ -n "$KNOWN_HOSTS" ]; then
+            printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            echo "::warning::DEPLOY_KNOWN_HOSTS не задан — ключ сервера принимается при первом подключении."
+            ssh-keyscan -H "$DEPLOY_HOST" > ~/.ssh/known_hosts 2>/dev/null
+          fi
+      - name: Выкладка
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          ENV_FILE: ${{ secrets.DEPLOY_ENV_FILE }}
+        run: |
+          dir="${DEPLOY_PATH:-lanwash-backend}"
+          target="$DEPLOY_USER@$DEPLOY_HOST"
+          ssh_cmd=(ssh -i ~/.ssh/deploy -o BatchMode=yes "$target")
+          "${ssh_cmd[@]}" "mkdir -p '$dir/deploy'"
+          scp -i ~/.ssh/deploy -o BatchMode=yes compose.yml "$target:$dir/compose.yml"
+          scp -i ~/.ssh/deploy -o BatchMode=yes deploy/Caddyfile "$target:$dir/deploy/Caddyfile"
+          if [ -n "$ENV_FILE" ]; then
+            printf '%s\n' "$ENV_FILE" | "${ssh_cmd[@]}" "umask 077 && cat > '$dir/.env'"
+          fi
+          docker save "lanwash-backend:${GITHUB_SHA}" | gzip | "${ssh_cmd[@]}" "gunzip | docker load"
+          "${ssh_cmd[@]}" "docker tag lanwash-backend:${GITHUB_SHA} lanwash-backend:current && docker rmi lanwash-backend:${GITHUB_SHA} >/dev/null"
+          "${ssh_cmd[@]}" "cd '$dir' && test -f .env && docker compose up -d --no-build --remove-orphans"
+          # Прошлые версии образа остаются без тега; удаляем только их.
+          "${ssh_cmd[@]}" "docker image prune -f --filter label=org.opencontainers.image.title=lanwash-backend >/dev/null"
+          for _ in $(seq 1 30); do
+            if "${ssh_cmd[@]}" "curl -fsS http://127.0.0.1:\${API_PORT:-8080}/healthz" >/dev/null 2>&1; then
+              echo "API отвечает"; exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::API не ответил на /healthz за 60 секунд"
+          "${ssh_cmd[@]}" "cd '$dir' && docker compose logs --tail=50 api"
+          exit 1
