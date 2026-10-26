@@ -1,0 +1,34 @@
+# Интеграционные тесты в Docker: docker compose -p lanwash-backend-test -f compose.test.yml run --rm test
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: test
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  test:
+    image: golang:1.27-alpine
+    working_dir: /src
+    environment:
+      CGO_ENABLED: "0"
+      # proxy.golang.org недоступен из некоторых сетей; на devbox: GOPROXY=https://goproxy.io,direct
+      GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+      TEST_DATABASE_URL: postgres://postgres:test@postgres:5432/postgres?sslmode=disable
+    volumes:
+      - .:/src
+      - gomod:/go/pkg/mod
+      - gocache:/root/.cache/go-build
+    command: ["go", "test", "-count=1", "./..."]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  gomod:
+  gocache:

@@ -1,0 +1,54 @@
+# Боевой стек: API + PostgreSQL. Caddy с автоматическим HTTPS включается профилем caddy,
+# если на сервере нет своего nginx: docker compose --profile caddy up -d
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: lanwash
+      POSTGRES_USER: lanwash
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?задайте POSTGRES_PASSWORD в .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lanwash -d lanwash"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    image: lanwash-backend:current
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://lanwash:${POSTGRES_PASSWORD}@postgres:5432/lanwash?sslmode=disable
+      MEDIA_DIR: /data/media
+      TRUST_PROXY: "true"
+    volumes:
+      - media:/data/media
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: [caddy]
+    restart: unless-stopped
+    environment:
+      API_DOMAIN: ${API_DOMAIN:-}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
+  media:
+  caddy_data:
