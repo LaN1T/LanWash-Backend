@@ -509,7 +509,7 @@ var pageTemplate = template.Must(template.New("page").Parse(`<!doctype html>
 <title>{{.Title}}</title>
 <style>
 body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#f4f6fb;color:#151a2d;display:flex;min-height:100vh;align-items:center;justify-content:center}
-main{background:#fff;border-radius:24px;padding:28px 24px;max-width:380px;width:calc(100% - 32px);box-shadow:0 8px 30px rgba(21,26,45,.08)}
+main{box-sizing:border-box;background:#fff;border-radius:24px;padding:28px 24px;max-width:380px;width:calc(100% - 32px);box-shadow:0 8px 30px rgba(21,26,45,.08)}
 h1{font-size:22px;margin:0 0 8px}p{color:#5b6178;line-height:1.45;margin:0 0 16px}.sum{font-size:30px;font-weight:700;color:#151a2d;margin:8px 0 20px}
 .badge{display:inline-block;background:#fff4d6;color:#7a5600;border-radius:999px;padding:4px 12px;font-size:13px;margin-bottom:12px}
 button,a.btn{display:block;width:100%;box-sizing:border-box;border:0;border-radius:16px;padding:15px;font-size:16px;font-weight:600;text-align:center;text-decoration:none;cursor:pointer;margin-top:10px}
