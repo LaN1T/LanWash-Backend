@@ -36,7 +36,9 @@ jobs:
       - uses: actions/setup-go@v5
         if: steps.secrets.outputs.ready == 'true'
         with:
-          go-version-file: go.mod
+          # Последний патч 1.27: в нём исправления уязвимостей стандартной библиотеки (govulncheck).
+          go-version: "1.27.x"
+          check-latest: true
       - name: Модульные тесты
         if: steps.secrets.outputs.ready == 'true'
         run: go test -count=1 ./internal/domain/
