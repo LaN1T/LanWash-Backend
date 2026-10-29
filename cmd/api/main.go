@@ -81,7 +81,7 @@ func run(log *slog.Logger) error {
 
 	server := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           httpapi.New(svc, httpapi.Config{TrustProxy: cfg.TrustProxy}, log),
+		Handler:           httpapi.New(svc, httpapi.Config{TrustProxy: cfg.TrustProxy, CORSOrigins: cfg.CORSOrigins}, log),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       2 * time.Minute,
 		WriteTimeout:      2 * time.Minute,

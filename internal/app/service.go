@@ -99,12 +99,16 @@ const (
 	carCols         = `id, user_id, brand, model, plate, region, is_default`
 	appointmentCols = `a.id, a.user_id, a.wash_id, a.car_id, a.service_ids, a.start_at, a.duration_minutes, a.total,
 		a.bonus_spend, a.cashback, a.status, a.post, a.completed_at, a.service_quotes, a.car_title, a.car_plate,
-		a.car_region, a.subscription_id, a.loyalty_rules_quote`
-	lotCols          = `id, user_id, owner_id, amount, remaining, expires_at, created_at`
-	operationCols    = `id, user_id, owner_id, type, amount, created_at, description, source_id, wash_id, actor_user_id, payment_channel`
-	rulesCols        = `owner_id, cashback_percent, max_spend_percent, validity_days, subscription_price`
+		a.car_region, a.subscription_id, a.loyalty_rules_quote, a.arrived_at, a.cancel_reason, a.walk_in`
+	lotCols       = `id, user_id, owner_id, amount, remaining, expires_at, created_at`
+	operationCols = `id, user_id, owner_id, type, amount, created_at, description, source_id, wash_id, actor_user_id, payment_channel`
+	// subscription_price для приложений до 1.4 — цена первого действующего абонемента сети.
+	rulesCols = `owner_id, cashback_percent, max_spend_percent, validity_days,
+		coalesce((select p.price from subscription_plans p where p.owner_id = loyalty_rules.owner_id and p.active
+			order by p.created_at, p.id limit 1), 0) as subscription_price`
 	employeeCols     = `id, owner_id, wash_id, name, position, active, phone, id as user_id`
-	subscriptionCols = `id, user_id, owner_id, title, remaining_visits, expires_at`
+	subscriptionCols = `id, user_id, owner_id, title, remaining_visits, expires_at, plan_id, total_visits, max_visit_total`
+	planCols         = `id, owner_id, title, visits, price, validity_days, max_visit_total, active, created_at`
 	networkCols      = `id, owner_id, name, price, wash_count, created_at, active`
 	receiptCols      = `id, user_id, wash_id, amount, created_at, approved,
 		case when photo_media is null then null else 'media:' || photo_media end as photo_path, approved_at, cashback`
@@ -195,7 +199,7 @@ func ownerKey(ownerID string) string { return "owner:" + ownerID }
 func userKey(userID string) string   { return "user:" + userID }
 func phoneKey(phone string) string   { return "phone:" + phone }
 
-// maintain — порт SnapshotMaintenance.refresh: сгорание бонусов и отмена записей прошедших дней.
+// maintain — порт SnapshotMaintenance.refresh: сгорание бонусов, отмена неявок и записей прошедших дней.
 func maintain(ctx context.Context, q db.Q, now int64) error {
 	if _, err := q.Exec(ctx, `
 		with old as (
@@ -209,8 +213,13 @@ func maintain(ctx context.Context, q db.Q, now int64) error {
 		on conflict (id) do nothing`, now); err != nil {
 		return err
 	}
-	_, err := q.Exec(ctx, `update appointments set status = 'CANCELLED' where status = 'EXPECTED' and start_at < $1`,
-		domain.StartOfDay(now))
+	if _, err := q.Exec(ctx, `update appointments set status = 'CANCELLED', cancel_reason = 'EXPIRED'
+		where status = 'EXPECTED' and start_at < $1`, domain.StartOfDay(now)); err != nil {
+		return err
+	}
+	// Неявка: через 20 минут после начала клиент так и не заехал в бокс. Резерв бонусов и абонемента освобождается вместе с записью.
+	_, err := q.Exec(ctx, `update appointments set status = 'CANCELLED', cancel_reason = 'NO_SHOW'
+		where status = 'EXPECTED' and arrived_at is null and start_at + $2 < $1`, now, int64(domain.NoShowMinutes)*60_000)
 	return err
 }
 

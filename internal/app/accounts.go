@@ -104,7 +104,9 @@ func (s *Service) Login(ctx context.Context, app App, phone, password, userID st
 	}
 	if len(allowed) == 0 {
 		if app == AppClient {
-			return LoginResult{}, domain.Forbidden("Это бизнес-аккаунт. Войдите в приложение LanWash Бизнес")
+			// Владелец или сотрудник может быть и клиентом: на тот же номер регистрируется отдельный аккаунт клиента.
+			return LoginResult{}, domain.Forbidden("Это бизнес-аккаунт — он открывается в приложении LanWash Бизнес. " +
+				"Чтобы записываться на мойку, зарегистрируйтесь как клиент на этот же номер")
 		}
 		return LoginResult{}, domain.Forbidden("Это аккаунт клиента. Войдите в приложение LanWash")
 	}
@@ -245,6 +247,14 @@ func (s *Service) ChangePassword(ctx context.Context, a *Actor, current, next st
 		}
 		if _, err := tx.Exec(ctx, `delete from sessions where user_id = $1 and token_hash <> $2`, a.User.ID, a.SessionHash); err != nil {
 			return err
+		}
+		if a.User.Role == domain.RoleEmployee {
+			// Сотрудник сменил выданный пароль — владельцу его больше не показываем.
+			_, err := tx.Exec(ctx, `update employees set temporary_password = '' where id = $1`, a.User.ID)
+			return err
+		}
+		if a.User.Role != domain.RoleOwner {
+			return nil
 		}
 		// Временный пароль из одобренной заявки больше не нужен.
 		_, err := tx.Exec(ctx, `update wash_applications set temporary_password = '' where temporary_password <> ''

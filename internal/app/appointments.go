@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"slices"
 
 	"github.com/jackc/pgx/v5"
@@ -166,7 +167,14 @@ func (s *Service) CancelAppointment(ctx context.Context, a *Actor, id string) er
 		if status == domain.StatusCompleted {
 			return domain.Invalid("Завершённую мойку нельзя отменить")
 		}
-		_, err = tx.Exec(ctx, `update appointments set status = 'CANCELLED' where id = $1`, id)
+		if status == domain.StatusCancelled {
+			return nil
+		}
+		reason := domain.CancelByWash
+		if booking.UserID == a.User.ID {
+			reason = domain.CancelByClient
+		}
+		_, err = tx.Exec(ctx, `update appointments set status = 'CANCELLED', cancel_reason = $2 where id = $1`, id, reason)
 		return err
 	})
 }
@@ -223,8 +231,9 @@ func (s *Service) CompleteAppointment(ctx context.Context, a *Actor, id string, 
 		if booking.Status != domain.StatusExpected {
 			return domain.Invalid("Отменённую запись нельзя завершить")
 		}
-		if !domain.IsExpectedToday(*booking, now) {
-			return domain.Invalid("Подтвердить можно только запись на сегодня")
+		// Клиент мог перепутать день и приехать раньше: запись на сегодня или на будущий день проводится как визит сейчас.
+		if !domain.IsReservationActive(*booking, now) {
+			return domain.Invalid("Подтвердить можно запись на сегодня или на будущие дни")
 		}
 		quote, rules, lots, err := quoteFor(ctx, tx, *booking, wash.OwnerID, now)
 		if err != nil {
@@ -271,11 +280,214 @@ func (s *Service) CompleteAppointment(ctx context.Context, a *Actor, id string, 
 			}
 			result.Status, result.CompletedAt, result.BonusSpend, result.Cashback = domain.StatusCompleted, &now, quote.BonusSpend, quote.Cashback
 		}
-		_, err = tx.Exec(ctx, `update appointments set status = 'COMPLETED', completed_at = $2, bonus_spend = $3, cashback = $4 where id = $1`,
-			id, now, result.BonusSpend, result.Cashback)
+		if result.ArrivedAt == nil {
+			result.ArrivedAt = &now
+		}
+		_, err = tx.Exec(ctx, `update appointments set status = 'COMPLETED', completed_at = $2, bonus_spend = $3, cashback = $4,
+			arrived_at = coalesce(arrived_at, $2) where id = $1`, id, now, result.BonusSpend, result.Cashback)
 		return err
 	})
 	return result, err
+}
+
+// SetArrival — сотрудник отмечает, что машина заехала в бокс (или снимает отметку, если ошибся).
+// Без отметки запись отменяется через NoShowMinutes после начала.
+func (s *Service) SetArrival(ctx context.Context, a *Actor, id string, arrived bool) (domain.Appointment, error) {
+	var result domain.Appointment
+	err := s.write(ctx, func(tx pgx.Tx, now int64) error {
+		booking, err := getAppointment(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if err := requireCashier(ctx, tx, a, booking.WashID); err != nil {
+			return err
+		}
+		if booking.Status != domain.StatusExpected {
+			return domain.Invalid("Отметить заезд можно только у ожидающей записи")
+		}
+		if !domain.IsReservationActive(*booking, now) {
+			return domain.Invalid("Отметить заезд можно у записи на сегодня или на будущие дни")
+		}
+		result = *booking
+		if arrived {
+			if booking.ArrivedAt != nil {
+				return nil
+			}
+			result.ArrivedAt = &now
+		} else {
+			result.ArrivedAt = nil
+		}
+		_, err = tx.Exec(ctx, `update appointments set arrived_at = $2 where id = $1`, id, result.ArrivedAt)
+		return err
+	})
+	return result, err
+}
+
+type WalkInInput struct {
+	ClientID       string                `json:"clientId"`
+	ServiceIDs     []string              `json:"serviceIds"`
+	BonusSpend     int                   `json:"bonusSpend"`
+	PaymentChannel domain.PaymentChannel `json:"paymentChannel"`
+	SubscriptionID string                `json:"subscriptionId"`
+}
+
+// CompleteWalkIn — визит без записи по личному QR клиента: сотрудник выбирает услуги, принимает оплату, клиенту начисляется кешбэк.
+func (s *Service) CompleteWalkIn(ctx context.Context, a *Actor, in WalkInInput) (domain.Appointment, error) {
+	if err := requireRole(a, domain.RoleEmployee); err != nil {
+		return domain.Appointment{}, err
+	}
+	if a.User.WashID == nil {
+		return domain.Appointment{}, domain.Forbidden("Сотрудник не привязан к мойке")
+	}
+	washID := *a.User.WashID
+	var visit domain.Appointment
+	err := s.write(ctx, func(tx pgx.Tx, now int64) error {
+		if err := requireCashier(ctx, tx, a, washID); err != nil {
+			return err
+		}
+		wash, err := getWash(ctx, tx, washID)
+		if err != nil {
+			return err
+		}
+		if err := db.Lock(ctx, tx, ownerKey(wash.OwnerID), userKey(in.ClientID)); err != nil {
+			return err
+		}
+		client, err := db.One[domain.User](ctx, tx, `select `+userCols+` from users where id = $1 and role = 'CLIENT'`, in.ClientID)
+		if err != nil {
+			return err
+		}
+		if client == nil {
+			return domain.NotFound("Клиент не найден. Попросите показать личный QR из приложения LanWash")
+		}
+		services, err := db.All[domain.Service](ctx, tx, `select `+serviceCols+` from services where wash_id = $1 order by position, id`, wash.ID)
+		if err != nil {
+			return err
+		}
+		selected, ok := domain.SelectServices(services, wash.ID, in.ServiceIDs)
+		if !ok {
+			return domain.Invalid("Выберите одну основную услугу")
+		}
+		duration, total := 0, 0
+		quotes := make([]domain.BookedService, 0, len(selected))
+		ids := make([]string, 0, len(selected))
+		for _, svc := range selected {
+			duration += svc.DurationMinutes
+			total += svc.Price
+			quotes = append(quotes, domain.BookedService{ID: svc.ID, Name: svc.Name, Price: svc.Price})
+			ids = append(ids, svc.ID)
+		}
+		rules, err := rulesFor(ctx, tx, wash.OwnerID)
+		if err != nil {
+			return err
+		}
+		actorID := a.User.ID
+		visit = domain.Appointment{ID: auth.RandomID("visit"), UserID: client.ID, WashID: wash.ID, ServiceIDs: ids, StartAt: now,
+			DurationMinutes: duration, Total: total, Status: domain.StatusCompleted, CompletedAt: &now, ServiceQuotes: quotes,
+			LoyaltyRulesQuote: &rules, ArrivedAt: &now, WalkIn: true}
+		if in.SubscriptionID != "" {
+			sub, err := db.One[domain.Subscription](ctx, tx, `select `+subscriptionCols+` from subscriptions where id = $1 for update`, in.SubscriptionID)
+			if err != nil {
+				return err
+			}
+			if sub == nil || sub.UserID != client.ID || sub.OwnerID != wash.OwnerID || sub.ExpiresAt <= now {
+				return domain.Invalid("Абонемент не подходит для этой мойки или истёк")
+			}
+			var reservations int
+			if err := tx.QueryRow(ctx, `select count(*)::int from appointments where subscription_id = $1 and status = 'EXPECTED'
+				and start_at >= $2`, sub.ID, domain.StartOfDay(now)).Scan(&reservations); err != nil {
+				return err
+			}
+			if sub.RemainingVisits <= reservations {
+				return domain.Invalid("Все оставшиеся мойки абонемента уже зарезервированы")
+			}
+			if len(selected) != 1 || selected[0].Extra || total > sub.MaxVisitTotal {
+				return domain.Invalid(fmt.Sprintf("Абонемент покрывает одну основную услугу до %d ₽ без дополнительных", sub.MaxVisitTotal))
+			}
+			if _, err := tx.Exec(ctx, `update subscriptions set remaining_visits = remaining_visits - 1 where id = $1`, sub.ID); err != nil {
+				return err
+			}
+			visit.SubscriptionID = &sub.ID
+			if err := insertOperations(ctx, tx, []domain.WalletOperation{{ID: "payment:" + visit.ID, UserID: client.ID,
+				OwnerID: wash.OwnerID, Type: domain.OpPayment, CreatedAt: now, Description: "Мойка по абонементу · " + wash.Name,
+				SourceID: visit.ID, WashID: &washID, ActorUserID: &actorID, PaymentChannel: domain.ChannelSubscription}}); err != nil {
+				return err
+			}
+		} else {
+			switch in.PaymentChannel {
+			case domain.ChannelCashier, domain.ChannelCash, domain.ChannelCashierCard:
+			default:
+				return domain.Invalid("Выберите канал оплаты на кассе")
+			}
+			lots, reserved, err := availableBalance(ctx, tx, client.ID, wash.OwnerID, "", now)
+			if err != nil {
+				return err
+			}
+			balance := max(domain.WalletBalance(lots, client.ID, wash.OwnerID, now)-reserved, 0)
+			limit, err := domain.MaxSpend(total, balance, rules)
+			if err != nil {
+				return err
+			}
+			if in.BonusSpend < 0 || in.BonusSpend > limit {
+				return domain.Invalid("Превышен лимит списания или бонусы уже зарезервированы")
+			}
+			cashback, err := domain.Cashback(total, in.BonusSpend, rules)
+			if err != nil {
+				return err
+			}
+			if err := settle(ctx, tx, lots, domain.SettleInput{UserID: client.ID, OwnerID: wash.OwnerID, WashID: wash.ID,
+				SourceID: visit.ID, Total: total, BonusSpend: in.BonusSpend, Now: now, Description: "Визит без записи · " + wash.Name,
+				Rules: rules, ActorUserID: &actorID, Channel: in.PaymentChannel}); err != nil {
+				return err
+			}
+			visit.BonusSpend, visit.Cashback = in.BonusSpend, cashback
+		}
+		_, err = tx.Exec(ctx, `insert into appointments (id, user_id, wash_id, car_id, service_ids, start_at, duration_minutes, total,
+			bonus_spend, cashback, status, post, completed_at, service_quotes, subscription_id, loyalty_rules_quote, arrived_at, walk_in, created_at)
+			values ($1, $2, $3, '', $4, $5, $6, $7, $8, $9, 'COMPLETED', 0, $5, $10, $11, $12, $5, true, $5)`,
+			visit.ID, visit.UserID, visit.WashID, visit.ServiceIDs, now, visit.DurationMinutes, visit.Total, visit.BonusSpend, visit.Cashback,
+			visit.ServiceQuotes, visit.SubscriptionID, visit.LoyaltyRulesQuote)
+		return err
+	})
+	return visit, err
+}
+
+// ClientCard — то, что нужно кассиру для визита без записи.
+type ClientCard struct {
+	Users         []domain.User         `json:"users"`
+	BonusLots     []domain.BonusLot     `json:"bonusLots"`
+	Subscriptions []domain.Subscription `json:"subscriptions"`
+	Appointments  []domain.Appointment  `json:"appointments"`
+}
+
+// ClientCard — данные клиента для визита без записи: имя, бонусы и абонементы в сети сотрудника, активные записи (для резерва бонусов).
+func (s *Service) ClientCard(ctx context.Context, a *Actor, clientID string) (ClientCard, error) {
+	card := ClientCard{Users: []domain.User{}, BonusLots: []domain.BonusLot{}, Subscriptions: []domain.Subscription{}, Appointments: []domain.Appointment{}}
+	if err := requireRole(a, domain.RoleEmployee); err != nil {
+		return card, err
+	}
+	if a.User.WashID == nil || a.User.OwnerID == nil {
+		return card, domain.Forbidden("Сотрудник не привязан к мойке")
+	}
+	if err := requireCashier(ctx, s.pool, a, *a.User.WashID); err != nil {
+		return card, err
+	}
+	ownerID, now := *a.User.OwnerID, s.Now()
+	if err := load(ctx, s.pool, &card.Users, `select `+userCols+` from users where id = $1 and role = 'CLIENT'`, clientID); err != nil {
+		return card, err
+	}
+	if len(card.Users) == 0 {
+		return card, domain.NotFound("Клиент не найден. Попросите показать личный QR из приложения LanWash")
+	}
+	if err := load(ctx, s.pool, &card.BonusLots, `select `+lotCols+` from bonus_lots where user_id = $1 and owner_id = $2`, clientID, ownerID); err != nil {
+		return card, err
+	}
+	if err := load(ctx, s.pool, &card.Subscriptions, `select `+subscriptionCols+` from subscriptions where user_id = $1 and owner_id = $2
+		and expires_at > $3 and remaining_visits > 0`, clientID, ownerID, now); err != nil {
+		return card, err
+	}
+	err := load(ctx, s.pool, &card.Appointments, `select `+appointmentCols+` from appointments a where a.user_id = $1 and a.status = 'EXPECTED'
+		and a.start_at >= $2 and a.wash_id in (select id from washes where owner_id = $3)`, clientID, domain.StartOfDay(now), ownerID)
+	return card, err
 }
 
 // settle проводит оплату по бонусному счёту, если она ещё не проведена (идемпотентность по "payment:<sourceId>").
@@ -363,8 +575,8 @@ func (s *Service) UseSubscription(ctx context.Context, a *Actor, appointmentID, 
 				return err
 			}
 		}
-		if !baseService || booking.Total > domain.SubscriptionMaxVisitTotal {
-			return domain.Invalid("Абонемент покрывает одну базовую мойку до 800 ₽ без дополнительных услуг")
+		if !baseService || booking.Total > sub.MaxVisitTotal {
+			return domain.Invalid(fmt.Sprintf("Абонемент покрывает одну основную услугу до %d ₽ без дополнительных", sub.MaxVisitTotal))
 		}
 		var reservations int
 		if err := tx.QueryRow(ctx, `select count(*)::int from appointments where subscription_id = $1 and status = 'EXPECTED'

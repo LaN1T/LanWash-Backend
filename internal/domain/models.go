@@ -64,6 +64,8 @@ type Review struct {
 	Rating    int    `json:"rating" db:"rating"`
 	CreatedAt int64  `json:"createdAt" db:"created_at"`
 	Text      string `json:"text" db:"text"`
+	// UserID приходит только в собственном отзыве клиента: по нему приложение предлагает его изменить.
+	UserID *string `json:"userId" db:"user_id"`
 }
 
 type Service struct {
@@ -97,6 +99,21 @@ const (
 	StatusCancelled AppointmentStatus = "CANCELLED"
 )
 
+// CancelReason — кто или что отменило запись. Пустая строка — записи, отменённые до появления причин.
+type CancelReason string
+
+const (
+	CancelByClient CancelReason = "CLIENT"
+	CancelByWash   CancelReason = "WASH"
+	// CancelNoShow — клиент не заехал в бокс в течение NoShowMinutes после начала записи.
+	CancelNoShow CancelReason = "NO_SHOW"
+	// CancelExpired — ожидающая запись прошедшего дня.
+	CancelExpired CancelReason = "EXPIRED"
+)
+
+// NoShowMinutes — опоздание, после которого запись без заезда в бокс отменяется.
+const NoShowMinutes = 20
+
 type BookedService struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
@@ -123,6 +140,11 @@ type Appointment struct {
 	CarRegion         string            `json:"carRegion" db:"car_region"`
 	SubscriptionID    *string           `json:"subscriptionId" db:"subscription_id"`
 	LoyaltyRulesQuote *LoyaltyRules     `json:"loyaltyRulesQuote" db:"loyalty_rules_quote"`
+	// ArrivedAt — когда сотрудник отметил заезд в бокс.
+	ArrivedAt    *int64       `json:"arrivedAt" db:"arrived_at"`
+	CancelReason CancelReason `json:"cancelReason" db:"cancel_reason"`
+	// WalkIn — визит без записи: сотрудник провёл его по личному QR клиента.
+	WalkIn bool `json:"walkIn" db:"walk_in"`
 }
 
 func (a Appointment) EndAt() int64 { return a.StartAt + int64(a.DurationMinutes)*60_000 }
@@ -197,7 +219,8 @@ type LoyaltyRules struct {
 	CashbackPercent int    `json:"cashbackPercent" db:"cashback_percent"`
 	MaxSpendPercent int    `json:"maxSpendPercent" db:"max_spend_percent"`
 	ValidityDays    int    `json:"validityDays" db:"validity_days"`
-	// SubscriptionPrice — цена абонемента «10 базовых моек» в рублях; 0 — абонемент не продаётся.
+	// SubscriptionPrice — для приложений до 1.4: цена первого действующего абонемента сети, 0 — абонементов нет.
+	// Абонементы теперь настраиваются как SubscriptionPlan.
 	SubscriptionPrice int `json:"subscriptionPrice" db:"subscription_price"`
 }
 
@@ -262,6 +285,8 @@ type Employee struct {
 	Active   bool   `json:"active" db:"active"`
 	Phone    string `json:"phone" db:"phone"`
 	UserID   string `json:"userId" db:"user_id"`
+	// TemporaryPassword видит только владелец, пока сотрудник не сменит пароль.
+	TemporaryPassword string `json:"temporaryPassword" db:"temporary_password"`
 }
 
 type ReceiptClaim struct {
@@ -277,12 +302,46 @@ type ReceiptClaim struct {
 }
 
 type Subscription struct {
-	ID              string `json:"id" db:"id"`
-	UserID          string `json:"userId" db:"user_id"`
-	OwnerID         string `json:"ownerId" db:"owner_id"`
-	Title           string `json:"title" db:"title"`
-	RemainingVisits int    `json:"remainingVisits" db:"remaining_visits"`
-	ExpiresAt       int64  `json:"expiresAt" db:"expires_at"`
+	ID              string  `json:"id" db:"id"`
+	UserID          string  `json:"userId" db:"user_id"`
+	OwnerID         string  `json:"ownerId" db:"owner_id"`
+	Title           string  `json:"title" db:"title"`
+	RemainingVisits int     `json:"remainingVisits" db:"remaining_visits"`
+	ExpiresAt       int64   `json:"expiresAt" db:"expires_at"`
+	PlanID          *string `json:"planId" db:"plan_id"`
+	TotalVisits     int     `json:"totalVisits" db:"total_visits"`
+	// MaxVisitTotal — абонемент покрывает одну основную услугу без дополнительных не дороже этой суммы.
+	MaxVisitTotal int `json:"maxVisitTotal" db:"max_visit_total"`
+}
+
+// SubscriptionPlan — абонемент, который продаёт сеть: число моек, цена, срок и потолок стоимости мойки.
+type SubscriptionPlan struct {
+	ID            string `json:"id" db:"id"`
+	OwnerID       string `json:"ownerId" db:"owner_id"`
+	Title         string `json:"title" db:"title"`
+	Visits        int    `json:"visits" db:"visits"`
+	Price         int    `json:"price" db:"price"`
+	ValidityDays  int    `json:"validityDays" db:"validity_days"`
+	MaxVisitTotal int    `json:"maxVisitTotal" db:"max_visit_total"`
+	Active        bool   `json:"active" db:"active"`
+	CreatedAt     int64  `json:"createdAt" db:"created_at"`
+}
+
+// ValidatePlan — те же границы, что и в приложении.
+func ValidatePlan(p SubscriptionPlan) error {
+	switch {
+	case Len(Trim(p.Title)) < 2 || Len(Trim(p.Title)) > 60 || HasControl(p.Title):
+		return Invalid("Название абонемента — от 2 до 60 символов")
+	case p.Visits < 1 || p.Visits > 100:
+		return Invalid("Количество моек — от 1 до 100")
+	case p.Price < 100 || p.Price > 100_000:
+		return Invalid("Цена абонемента — от 100 до 100 000 ₽")
+	case p.ValidityDays < 1 || p.ValidityDays > 365:
+		return Invalid("Срок действия — от 1 до 365 дней")
+	case p.MaxVisitTotal < 100 || p.MaxVisitTotal > 100_000:
+		return Invalid("Стоимость одной мойки — от 100 до 100 000 ₽")
+	}
+	return nil
 }
 
 type WashNetwork struct {
@@ -297,32 +356,24 @@ type WashNetwork struct {
 
 // Snapshot — данные, видимые текущему пользователю. Совпадает с Kotlin AppSnapshot.
 type Snapshot struct {
-	Users            []User            `json:"users"`
-	Washes           []Wash            `json:"washes"`
-	Services         []Service         `json:"services"`
-	Cars             []Car             `json:"cars"`
-	Appointments     []Appointment     `json:"appointments"`
-	BonusLots        []BonusLot        `json:"bonusLots"`
-	Operations       []WalletOperation `json:"operations"`
-	Rules            []LoyaltyRules    `json:"rules"`
-	WashApplications []WashApplication `json:"washApplications"`
-	Complaints       []Complaint       `json:"complaints"`
-	Employees        []Employee        `json:"employees"`
-	ReceiptClaims    []ReceiptClaim    `json:"receiptClaims"`
-	Subscriptions    []Subscription    `json:"subscriptions"`
-	Networks         []WashNetwork     `json:"networks"`
-	Reviews          []Review          `json:"reviews"`
-	CurrentUserID    *string           `json:"currentUserId"`
+	Users            []User             `json:"users"`
+	Washes           []Wash             `json:"washes"`
+	Services         []Service          `json:"services"`
+	Cars             []Car              `json:"cars"`
+	Appointments     []Appointment      `json:"appointments"`
+	BonusLots        []BonusLot         `json:"bonusLots"`
+	Operations       []WalletOperation  `json:"operations"`
+	Rules            []LoyaltyRules     `json:"rules"`
+	WashApplications []WashApplication  `json:"washApplications"`
+	Complaints       []Complaint        `json:"complaints"`
+	Employees        []Employee         `json:"employees"`
+	ReceiptClaims    []ReceiptClaim     `json:"receiptClaims"`
+	Subscriptions    []Subscription     `json:"subscriptions"`
+	Networks         []WashNetwork      `json:"networks"`
+	Reviews          []Review           `json:"reviews"`
+	Plans            []SubscriptionPlan `json:"subscriptionPlans"`
+	CurrentUserID    *string            `json:"currentUserId"`
 }
-
-// Subscription offer: условия абонемента взяты из Android-приложения.
-const (
-	SubscriptionTitle        = "10 базовых моек"
-	SubscriptionVisits       = 10
-	SubscriptionValidityDays = 30
-	// Абонемент покрывает одну базовую мойку до этой суммы.
-	SubscriptionMaxVisitTotal = 800
-)
 
 // NetworkPrice — стоимость подключения сети: 1999 ₽ + 999 ₽ за каждую мойку сверх первой.
 func NetworkPrice(washCount int) int { return 1999 + 999*(washCount-1) }

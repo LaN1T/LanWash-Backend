@@ -78,13 +78,14 @@ func IsExpectedToday(a Appointment, now int64) bool {
 	return a.Status == StatusExpected && DateKey(a.StartAt) == DateKey(now)
 }
 
-// FreePosts — сколько постов мойки свободно прямо сейчас.
+// FreePosts — сколько постов мойки свободно прямо сейчас: пост занят по расписанию записи
+// или машиной, которая заехала в бокс и ещё не оплатила визит.
 func FreePosts(wash Wash, appointments []Appointment, now int64) int {
 	free := 0
 	for post := 1; post <= wash.Posts; post++ {
 		busy := false
 		for _, a := range appointments {
-			if a.WashID == wash.ID && a.Post == post && a.Status == StatusExpected && now >= a.StartAt && now < a.EndAt() {
+			if a.WashID == wash.ID && a.Post == post && a.Status == StatusExpected && (a.ArrivedAt != nil || now >= a.StartAt && now < a.EndAt()) {
 				busy = true
 				break
 			}

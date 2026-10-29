@@ -17,6 +17,8 @@ import (
 
 type Config struct {
 	TrustProxy bool
+	// CORSOrigins — origin сайтов, которым браузер разрешает вызывать API без токена (например, анкета мойки на лендинге).
+	CORSOrigins []string
 }
 
 type Server struct {
@@ -32,8 +34,9 @@ func New(svc *app.Service, cfg Config, log *slog.Logger) http.Handler {
 		loginIP:    newLimiter(30, time.Minute),
 		loginPhone: newLimiter(10, 15*time.Minute),
 		register:   newLimiter(10, time.Hour),
-		anonymous:  newLimiter(20, time.Hour),
-		uploads:    newLimiter(120, time.Hour),
+		// Анкета мойки с сайта или из приложения: до 12 фото и сама заявка — запас на пару повторных попыток.
+		anonymous: newLimiter(60, time.Hour),
+		uploads:   newLimiter(120, time.Hour),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
@@ -53,6 +56,9 @@ func New(svc *app.Service, cfg Config, log *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /v1/appointments/{id}/cancel", s.auth(s.handleCancelAppointment))
 	mux.HandleFunc("POST /v1/appointments/{id}/complete", s.auth(s.handleCompleteAppointment))
 	mux.HandleFunc("POST /v1/appointments/{id}/subscription", s.auth(s.handleUseSubscription))
+	mux.HandleFunc("POST /v1/appointments/{id}/arrival", s.auth(s.handleArrival))
+	mux.HandleFunc("POST /v1/walk-ins", s.auth(s.handleWalkIn))
+	mux.HandleFunc("GET /v1/clients/{id}", s.auth(s.handleClientCard))
 
 	mux.HandleFunc("POST /v1/receipts", s.auth(s.handleSubmitReceipt))
 	mux.HandleFunc("POST /v1/receipts/{id}/decision", s.auth(s.handleDecideReceipt))
@@ -63,6 +69,7 @@ func New(svc *app.Service, cfg Config, log *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /v1/wash-applications", s.optional(s.handleSubmitApplication))
 	mux.HandleFunc("GET /v1/wash-applications", s.handleLookupApplications)
 	mux.HandleFunc("POST /v1/wash-applications/{id}/decision", s.auth(s.handleDecideApplication))
+	mux.HandleFunc("PATCH /v1/wash-applications/{id}", s.auth(s.handleUpdateApplication))
 
 	mux.HandleFunc("PATCH /v1/washes/{id}", s.auth(s.handleUpdateWash))
 	mux.HandleFunc("DELETE /v1/washes/{id}/cover", s.auth(s.handleRemoveCover))
@@ -71,9 +78,13 @@ func New(svc *app.Service, cfg Config, log *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /v1/washes/{id}/employees", s.auth(s.handleAddEmployee))
 	mux.HandleFunc("POST /v1/employees/{id}/active", s.auth(s.handleEmployeeActive))
 	mux.HandleFunc("PUT /v1/loyalty-rules", s.auth(s.handleLoyaltyRules))
+	mux.HandleFunc("POST /v1/subscription-plans", s.auth(s.handleSavePlan))
+	mux.HandleFunc("PATCH /v1/subscription-plans/{id}", s.auth(s.handleSavePlan))
+	mux.HandleFunc("PATCH /v1/admin/washes/{id}", s.auth(s.handleAdminUpdateWash))
 	mux.HandleFunc("POST /v1/washes/{id}/published", s.auth(s.handlePublishWash))
 	mux.HandleFunc("POST /v1/complaints/{id}/resolve", s.auth(s.handleResolveComplaint))
 	mux.HandleFunc("GET /v1/washes/{id}/reviews", s.optional(s.handleReviews))
+	mux.HandleFunc("POST /v1/washes/{id}/reviews", s.auth(s.handleSubmitReview))
 	mux.HandleFunc("GET /v1/operations.csv", s.auth(s.handleExportCSV))
 
 	mux.HandleFunc("POST /v1/payments", s.auth(s.handleStartPayment))
@@ -86,7 +97,7 @@ func New(svc *app.Service, cfg Config, log *slog.Logger) http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, domain.NotFound("Не найдено"))
 	})
-	return s.logRequests(mux)
+	return s.logRequests(s.cors(mux))
 }
 
 func ok(w http.ResponseWriter) { writeJSON(w, http.StatusOK, map[string]bool{"ok": true}) }
@@ -425,12 +436,102 @@ func (s *Server) handleEmployeeActive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLoyaltyRules(w http.ResponseWriter, r *http.Request) {
-	var in domain.LoyaltyRules
+	var in struct {
+		domain.LoyaltyRules
+		// Только приложения до 1.4: цена абонемента «10 базовых моек».
+		LegacyPrice *int `json:"subscriptionPrice"`
+	}
 	if err := decode(w, r, &in); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	s.simple(w, r, s.svc.UpdateLoyaltyRules(r.Context(), actorFrom(r), in))
+	s.simple(w, r, s.svc.UpdateLoyaltyRules(r.Context(), actorFrom(r), in.LoyaltyRules, in.LegacyPrice))
+}
+
+func (s *Server) handleSavePlan(w http.ResponseWriter, r *http.Request) {
+	var in app.PlanInput
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	plan, err := s.svc.SavePlan(r.Context(), actorFrom(r), r.PathValue("id"), in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+func (s *Server) handleAdminUpdateWash(w http.ResponseWriter, r *http.Request) {
+	var in app.AdminWashInput
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.simple(w, r, s.svc.AdminUpdateWash(r.Context(), actorFrom(r), r.PathValue("id"), in))
+}
+
+func (s *Server) handleUpdateApplication(w http.ResponseWriter, r *http.Request) {
+	var in app.ApplicationEdit
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.simple(w, r, s.svc.UpdateApplication(r.Context(), actorFrom(r), r.PathValue("id"), in))
+}
+
+func (s *Server) handleSubmitReview(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Rating int
+		Text   string
+	}
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	review, err := s.svc.SubmitReview(r.Context(), actorFrom(r), r.PathValue("id"), in.Rating, in.Text)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, review)
+}
+
+func (s *Server) handleArrival(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Arrived bool }
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	appt, err := s.svc.SetArrival(r.Context(), actorFrom(r), r.PathValue("id"), in.Arrived)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, appt)
+}
+
+func (s *Server) handleWalkIn(w http.ResponseWriter, r *http.Request) {
+	var in app.WalkInInput
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	visit, err := s.svc.CompleteWalkIn(r.Context(), actorFrom(r), in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, visit)
+}
+
+func (s *Server) handleClientCard(w http.ResponseWriter, r *http.Request) {
+	card, err := s.svc.ClientCard(r.Context(), actorFrom(r), r.PathValue("id"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, card)
 }
 
 func (s *Server) handlePublishWash(w http.ResponseWriter, r *http.Request) {

@@ -150,6 +150,43 @@ type DecisionInput struct {
 	Longitude *float64 `json:"longitude"`
 }
 
+type ApplicationEdit struct {
+	ContactName string `json:"contactName"`
+	WashName    string `json:"washName"`
+	Address     string `json:"address"`
+	Posts       int    `json:"posts"`
+	Description string `json:"description"`
+}
+
+// UpdateApplication — модератор исправляет заявку перед решением: адрес, название, число постов, описание.
+func (s *Service) UpdateApplication(ctx context.Context, a *Actor, id string, in ApplicationEdit) error {
+	if err := requireRole(a, domain.RoleAdmin); err != nil {
+		return err
+	}
+	contact, name, address, description := domain.Trim(in.ContactName), domain.Trim(in.WashName), domain.Trim(in.Address), domain.Trim(in.Description)
+	switch {
+	case domain.Len(contact) < 2 || domain.Len(contact) > 60:
+		return domain.Invalid("Введите имя от 2 до 60 символов")
+	case domain.Len(name) < 2 || domain.Len(name) > 80:
+		return domain.Invalid("Название должно содержать от 2 до 80 символов")
+	case domain.Len(address) < 5 || domain.Len(address) > 160:
+		return domain.Invalid("Адрес должен содержать от 5 до 160 символов")
+	case in.Posts < 1 || in.Posts > 20:
+		return domain.Invalid("Укажите от 1 до 20 постов")
+	case domain.Len(description) > 500:
+		return domain.Invalid("Описание должно содержать до 500 символов")
+	}
+	tag, err := s.pool.Exec(ctx, `update wash_applications set contact_name = $2, wash_name = $3, address = $4, posts = $5, description = $6
+		where id = $1 and status = 'PENDING'`, id, contact, name, address, in.Posts, description)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.Invalid("Заявка не найдена или уже рассмотрена")
+	}
+	return nil
+}
+
 // DecideApplication: одобрение создаёт мойку с услугами и, для нового владельца, его аккаунт с временным паролем.
 func (s *Service) DecideApplication(ctx context.Context, a *Actor, id string, in DecisionInput) error {
 	if err := requireRole(a, domain.RoleAdmin); err != nil {

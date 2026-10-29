@@ -347,3 +347,113 @@ func TestAccessControl(t *testing.T) {
 		t.Fatalf("disabled employee: HTTP %d", code)
 	}
 }
+
+// Заезд в бокс, неявка, запись на завтра, визит без записи, отзыв, свой абонемент и выданный пароль сотрудника.
+func TestVisitFlowAndOwnerSettings(t *testing.T) {
+	e := setup(t, testGateway)
+	w := e.onboard()
+	ctx := context.Background()
+	clientID := e.snapshot(w.client).Users[0].ID
+
+	// Без отметки заезда запись отменяется через 20 минут после начала.
+	late := e.book(w, 12, []string{w.baseService}, 0)
+	e.clock.Store(domain.AtHour(start, 12) + 21*60_000)
+	if err := e.svc.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// С отметкой заезда запись ждёт оплаты сколько нужно.
+	inBox := e.book(w, 14, []string{w.baseService}, 0)
+	e.clock.Store(domain.AtHour(start, 14) + 5*60_000)
+	e.must(http.MethodPost, "/v1/appointments/"+inBox.ID+"/arrival", w.employee, map[string]bool{"arrived": true}, nil)
+	e.clock.Store(domain.AtHour(start, 14) + 50*60_000)
+	if err := e.svc.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Запись на завтра можно провести сегодня, если клиент перепутал день.
+	tomorrow := domain.Appointment{}
+	e.must(http.MethodPost, "/v1/appointments", w.client, map[string]any{"washId": w.washID, "carId": w.carID,
+		"serviceIds": []string{w.baseService}, "startAt": domain.AtHour(start+domain.DayMillis, 12)}, &tomorrow)
+	e.must(http.MethodPost, "/v1/appointments/"+tomorrow.ID+"/complete", w.employee, map[string]any{"paymentChannel": "CASH"}, nil)
+	client := e.snapshot(w.client)
+	status := map[string]domain.Appointment{}
+	for _, a := range client.Appointments {
+		status[a.ID] = a
+	}
+	if a := status[late.ID]; a.Status != domain.StatusCancelled || a.CancelReason != domain.CancelNoShow {
+		t.Fatalf("no-show: %+v", a)
+	}
+	if a := status[inBox.ID]; a.Status != domain.StatusExpected || a.ArrivedAt == nil {
+		t.Fatalf("arrived: %+v", a)
+	}
+	if a := status[tomorrow.ID]; a.Status != domain.StatusCompleted {
+		t.Fatalf("tomorrow's booking: %+v", a)
+	}
+
+	// Визит без записи по личному QR: кешбэк начисляется как за запись.
+	var card app.ClientCard
+	e.must(http.MethodGet, "/v1/clients/"+clientID, w.employee, nil, &card)
+	if len(card.Users) != 1 || card.Users[0].Name != "Анна Клиент" {
+		t.Fatalf("client card: %+v", card)
+	}
+	var visit domain.Appointment
+	e.must(http.MethodPost, "/v1/walk-ins", w.employee, map[string]any{"clientId": clientID, "serviceIds": []string{w.baseService},
+		"paymentChannel": "CASH"}, &visit)
+	if !visit.WalkIn || visit.Status != domain.StatusCompleted || visit.Cashback != 70 {
+		t.Fatalf("walk-in: %+v", visit)
+	}
+
+	// Отзыв — только после визита; свой отзыв приходит с userId, чужим его не видно.
+	var review domain.Review
+	e.must(http.MethodPost, "/v1/washes/"+w.washID+"/reviews", w.client, map[string]any{"rating": 5, "text": "Быстро и чисто"}, &review)
+	var reviews []domain.Review
+	e.must(http.MethodGet, "/v1/washes/"+w.washID+"/reviews", w.client, nil, &reviews)
+	if len(reviews) != 1 || reviews[0].UserID == nil {
+		t.Fatalf("own review: %+v", reviews)
+	}
+	e.must(http.MethodGet, "/v1/washes/"+w.washID+"/reviews", "", nil, &reviews)
+	if reviews[0].UserID != nil {
+		t.Fatalf("review author id leaked: %+v", reviews[0])
+	}
+	var stranger app.LoginResult
+	e.must(http.MethodPost, "/v1/auth/register", "", map[string]string{"app": "client", "name": "Борис",
+		"phone": "+79000000005", "password": "Other2026pass"}, &stranger)
+	if code := e.call(http.MethodPost, "/v1/washes/"+w.washID+"/reviews", stranger.Token, map[string]any{"rating": 1}, nil); code != http.StatusBadRequest {
+		t.Fatalf("review without visit: HTTP %d", code)
+	}
+
+	// Свой абонемент владельца: клиент покупает его по планId и получает его условия.
+	var plan domain.SubscriptionPlan
+	e.must(http.MethodPost, "/v1/subscription-plans", w.owner, map[string]any{"title": "5 комплексных", "visits": 5, "price": 2500,
+		"validityDays": 60, "maxVisitTotal": 1000}, &plan)
+	if got := len(e.snapshot(w.client).Plans); got != 2 { // ещё «10 базовых моек» из старой цены в правилах
+		t.Fatalf("client sees %d plans", got)
+	}
+	var p app.Payment
+	e.must(http.MethodPost, "/v1/payments", w.client, map[string]string{"kind": "subscription", "planId": plan.ID}, &p)
+	resp, err := http.PostForm(p.ConfirmationURL, url.Values{"action": {"succeed"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	e.must(http.MethodGet, "/v1/payments/"+p.ID, w.client, nil, &p)
+	subs := e.snapshot(w.client).Subscriptions
+	if p.Amount != 2500 || len(subs) != 1 || subs[0].TotalVisits != 5 || subs[0].MaxVisitTotal != 1000 || subs[0].Title != "5 комплексных" {
+		t.Fatalf("plan purchase: %+v %+v", p, subs)
+	}
+
+	// Пароль сотрудника придумывает сервер, владелец видит его, пока сотрудник не сменит пароль.
+	var employee domain.Employee
+	e.must(http.MethodPost, "/v1/washes/"+w.washID+"/employees", w.owner, map[string]string{"name": "Олег Оператор",
+		"position": "Оператор", "phone": "+79000000006"}, &employee)
+	if employee.TemporaryPassword == "" {
+		t.Fatal("no temporary password")
+	}
+	token := e.login("business", "+79000000006", employee.TemporaryPassword)
+	e.must(http.MethodPost, "/v1/me/password", token, map[string]string{"currentPassword": employee.TemporaryPassword,
+		"newPassword": "Operator2026pass"}, nil)
+	for _, emp := range e.snapshot(w.owner).Employees {
+		if emp.ID == employee.ID && emp.TemporaryPassword != "" {
+			t.Fatal("temporary password still shown after change")
+		}
+	}
+}

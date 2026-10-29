@@ -17,6 +17,8 @@ type Config struct {
 	AppSecret   string
 	MediaDir    string
 	TrustProxy  bool
+	// CORSOrigins — сайты, с которых браузер может звать API (анкета подключения мойки на лендинге).
+	CORSOrigins []string
 
 	YooKassaShopID      string
 	YooKassaSecretKey   string
@@ -38,6 +40,16 @@ func flag(key string) bool {
 	return v
 }
 
+func list(v string) []string {
+	var out []string
+	for _, item := range strings.Split(v, ",") {
+		if item = strings.TrimRight(strings.TrimSpace(item), "/"); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
 func Load() (Config, error) {
 	vat, err := strconv.Atoi(env("YOOKASSA_VAT_CODE", "1"))
 	if err != nil || vat < 1 || vat > 12 {
@@ -50,6 +62,7 @@ func Load() (Config, error) {
 		AppSecret:           env("APP_SECRET", ""),
 		MediaDir:            env("MEDIA_DIR", "/data/media"),
 		TrustProxy:          flag("TRUST_PROXY"),
+		CORSOrigins:         list(env("CORS_ORIGINS", "https://lanwash.ru,https://www.lanwash.ru,https://mixelka75.github.io,https://lan1t.github.io")),
 		YooKassaShopID:      env("YOOKASSA_SHOP_ID", ""),
 		YooKassaSecretKey:   env("YOOKASSA_SECRET_KEY", ""),
 		YooKassaAPIURL:      env("YOOKASSA_API_URL", "https://api.yookassa.ru/v3"),

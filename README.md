@@ -46,10 +46,11 @@ internal/db      подключение, миграции, транзакции 
 | --- | --- |
 | `PUBLIC_URL` | внешний адрес API для ссылок оплаты, например `https://api.example.ru` |
 | `POSTGRES_PASSWORD` | пароль базы в `compose.yml` |
-| `APP_SECRET` | 32+ символа, шифрует временные пароли владельцев. Не меняйте после запуска |
+| `APP_SECRET` | 32+ символа, шифрует временные пароли владельцев и сотрудников. Не меняйте после запуска |
 | `YOOKASSA_SHOP_ID`, `YOOKASSA_SECRET_KEY` | ключи магазина ЮKassa (тестового или боевого) |
 | `YOOKASSA_SEND_RECEIPT`, `YOOKASSA_VAT_CODE` | данные для чека 54-ФЗ, если в магазине включены «Чеки от ЮKassa» |
 | `PAYMENTS_TEST_GATEWAY` | `true` — без ключей ЮKassa работает тестовая страница оплаты (деньги не списываются) |
+| `CORS_ORIGINS` | сайты через запятую, с которых браузер может звать API (анкета мойки на лендинге). По умолчанию lanwash.ru, www.lanwash.ru и GitHub Pages `mixelka75.github.io`, `lan1t.github.io` |
 | `API_DOMAIN` | домен для Caddy, если включён профиль `caddy` |
 
 Какой способ оплаты работает:

@@ -19,6 +19,7 @@ type Payment struct {
 	App             string  `json:"-" db:"app"`
 	Kind            string  `json:"kind" db:"kind"`
 	OwnerID         string  `json:"ownerId" db:"owner_id"`
+	PlanID          *string `json:"planId" db:"plan_id"`
 	NetworkName     string  `json:"-" db:"network_name"`
 	Amount          int     `json:"amount" db:"amount"`
 	Description     string  `json:"description" db:"description"`
@@ -31,11 +32,13 @@ type Payment struct {
 	CreatedAt int64   `json:"createdAt" db:"created_at"`
 }
 
-const paymentCols = `id, user_id, app, kind, owner_id, network_name, amount, description, status, provider, provider_payment_id,
+const paymentCols = `id, user_id, app, kind, owner_id, plan_id, network_name, amount, description, status, provider, provider_payment_id,
 	confirmation_url, result_id, created_at`
 
 type PaymentInput struct {
-	Kind        string `json:"kind"` // subscription | network
+	Kind string `json:"kind"` // subscription | network
+	// PlanID — какой абонемент сети купить. Приложения до 1.4 присылают только ownerId: им продаётся первый действующий абонемент.
+	PlanID      string `json:"planId"`
 	OwnerID     string `json:"ownerId"`
 	NetworkName string `json:"networkName"`
 }
@@ -53,28 +56,35 @@ func (s *Service) StartPayment(ctx context.Context, a *Actor, in PaymentInput) (
 			if err := requireRole(a, domain.RoleClient); err != nil {
 				return err
 			}
+			var plan *domain.SubscriptionPlan
+			var err error
+			if in.PlanID != "" {
+				plan, err = db.One[domain.SubscriptionPlan](ctx, tx, `select `+planCols+` from subscription_plans where id = $1 and active`, in.PlanID)
+			} else {
+				plan, err = db.One[domain.SubscriptionPlan](ctx, tx, `select `+planCols+` from subscription_plans where owner_id = $1 and active
+					order by created_at, id limit 1`, in.OwnerID)
+			}
+			if err != nil {
+				return err
+			}
+			if plan == nil {
+				return domain.Invalid("Абонемент в этой сети пока не продаётся")
+			}
 			var washName string
-			err := tx.QueryRow(ctx, `select name from washes where owner_id = $1 and published order by created_at limit 1`, in.OwnerID).Scan(&washName)
+			err = tx.QueryRow(ctx, `select name from washes where owner_id = $1 and published order by created_at limit 1`, plan.OwnerID).Scan(&washName)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.NotFound("Сеть моек не найдена")
 			}
 			if err != nil {
 				return err
 			}
-			rules, err := rulesFor(ctx, tx, in.OwnerID)
-			if err != nil {
-				return err
-			}
-			if rules.SubscriptionPrice <= 0 {
-				return domain.Invalid("Абонемент в этой сети пока не продаётся")
-			}
 			title := washName
 			var network string
-			if tx.QueryRow(ctx, `select name from networks where owner_id = $1 and active`, in.OwnerID).Scan(&network) == nil {
+			if tx.QueryRow(ctx, `select name from networks where owner_id = $1 and active`, plan.OwnerID).Scan(&network) == nil {
 				title = network
 			}
-			p.OwnerID, p.Amount = in.OwnerID, rules.SubscriptionPrice
-			p.Description = "Абонемент «" + domain.SubscriptionTitle + "» · " + title
+			p.OwnerID, p.PlanID, p.Amount = plan.OwnerID, &plan.ID, plan.Price
+			p.Description = "Абонемент «" + plan.Title + "» · " + title
 		case "network":
 			if err := requireRole(a, domain.RoleOwner); err != nil {
 				return err
@@ -103,9 +113,9 @@ func (s *Service) StartPayment(ctx context.Context, a *Actor, in PaymentInput) (
 			return domain.Invalid("Неизвестный тип платежа")
 		}
 		p.CreatedAt = now
-		_, err := tx.Exec(ctx, `insert into payments (id, user_id, app, kind, owner_id, network_name, amount, description, status, provider,
-			created_at, updated_at) values ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10, $10)`,
-			p.ID, p.UserID, p.App, p.Kind, p.OwnerID, p.NetworkName, p.Amount, p.Description, p.Provider, now)
+		_, err := tx.Exec(ctx, `insert into payments (id, user_id, app, kind, owner_id, plan_id, network_name, amount, description, status, provider,
+			created_at, updated_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', $10, $11, $11)`,
+			p.ID, p.UserID, p.App, p.Kind, p.OwnerID, p.PlanID, p.NetworkName, p.Amount, p.Description, p.Provider, now)
 		return err
 	})
 	if err != nil {
@@ -186,10 +196,21 @@ func (s *Service) ApplyPayment(ctx context.Context, id string, status payments.S
 			}
 			switch p.Kind {
 			case "subscription":
+				// Условия — те, за которые клиент заплатил: абонемент мог измениться или уйти с продажи, пока шла оплата.
+				plan := domain.SubscriptionPlan{Title: "10 базовых моек", Visits: 10, ValidityDays: 30, MaxVisitTotal: 800}
+				if p.PlanID != nil {
+					found, err := db.One[domain.SubscriptionPlan](ctx, tx, `select `+planCols+` from subscription_plans where id = $1`, *p.PlanID)
+					if err != nil {
+						return err
+					}
+					if found != nil {
+						plan = *found
+					}
+				}
 				subID := auth.RandomID("subscription")
-				if _, err := tx.Exec(ctx, `insert into subscriptions (id, user_id, owner_id, title, remaining_visits, expires_at, created_at, payment_id)
-					values ($1, $2, $3, $4, $5, $6, $7, $8)`, subID, p.UserID, p.OwnerID, domain.SubscriptionTitle, domain.SubscriptionVisits,
-					now+domain.SubscriptionValidityDays*domain.DayMillis, now, p.ID); err != nil {
+				if _, err := tx.Exec(ctx, `insert into subscriptions (id, user_id, owner_id, title, remaining_visits, expires_at, created_at, payment_id,
+					plan_id, total_visits, max_visit_total) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $5, $10)`, subID, p.UserID, p.OwnerID,
+					plan.Title, plan.Visits, now+int64(plan.ValidityDays)*domain.DayMillis, now, p.ID, p.PlanID, plan.MaxVisitTotal); err != nil {
 					return err
 				}
 				resultID = &subID

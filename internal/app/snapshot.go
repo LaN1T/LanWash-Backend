@@ -16,7 +16,7 @@ func (s *Service) Snapshot(ctx context.Context, a *Actor) (domain.Snapshot, erro
 		Appointments: []domain.Appointment{}, BonusLots: []domain.BonusLot{}, Operations: []domain.WalletOperation{},
 		Rules: []domain.LoyaltyRules{}, WashApplications: []domain.WashApplication{}, Complaints: []domain.Complaint{},
 		Employees: []domain.Employee{}, ReceiptClaims: []domain.ReceiptClaim{}, Subscriptions: []domain.Subscription{},
-		Networks: []domain.WashNetwork{}, Reviews: []domain.Review{}, CurrentUserID: &a.User.ID,
+		Networks: []domain.WashNetwork{}, Reviews: []domain.Review{}, Plans: []domain.SubscriptionPlan{}, CurrentUserID: &a.User.ID,
 	}
 	var err error
 	switch a.User.Role {
@@ -66,6 +66,10 @@ func (s *Service) clientSnapshot(ctx context.Context, a *Actor, snap *domain.Sna
 			return load(ctx, s.pool, &snap.Networks, `select `+networkCols+` from networks where active`)
 		},
 		func() error {
+			return load(ctx, s.pool, &snap.Plans, `select `+planCols+` from subscription_plans
+				where active and owner_id in (select owner_id from washes where published) order by owner_id, price, created_at`)
+		},
+		func() error {
 			return load(ctx, s.pool, &snap.Cars, `select `+carCols+` from cars where user_id = $1 order by created_at`, uid)
 		},
 		func() error {
@@ -77,7 +81,7 @@ func (s *Service) clientSnapshot(ctx context.Context, a *Actor, snap *domain.Sna
 			var busy []domain.Appointment
 			if err := load(ctx, s.pool, &busy, `select 'busy-' || md5(a.id) as id, '' as user_id, a.wash_id, '' as car_id,
 				'{}'::text[] as service_ids, a.start_at, a.duration_minutes, 0 as total, 0 as bonus_spend, 0 as cashback, a.status, a.post,
-				'[]'::jsonb as service_quotes, '' as car_title, '' as car_plate, '' as car_region
+				'[]'::jsonb as service_quotes, '' as car_title, '' as car_plate, '' as car_region, a.arrived_at
 				from appointments a where a.user_id <> $1 and a.status = 'EXPECTED' and a.start_at >= $2`, uid, domain.StartOfDay(now)); err != nil {
 				return err
 			}
@@ -247,7 +251,17 @@ func (s *Service) ownerSnapshot(ctx context.Context, a *Actor, snap *domain.Snap
 			return load(ctx, s.pool, &snap.Rules, `select `+rulesCols+` from loyalty_rules where owner_id = $1`, ownerID)
 		},
 		func() error {
-			return load(ctx, s.pool, &snap.Employees, `select `+employeeCols+` from employees where owner_id = $1 order by name`, ownerID)
+			if err := load(ctx, s.pool, &snap.Employees, `select `+employeeCols+`, temporary_password from employees
+				where owner_id = $1 order by name`, ownerID); err != nil {
+				return err
+			}
+			for i := range snap.Employees {
+				snap.Employees[i].TemporaryPassword = s.box.Open(snap.Employees[i].TemporaryPassword)
+			}
+			return nil
+		},
+		func() error {
+			return load(ctx, s.pool, &snap.Plans, `select `+planCols+` from subscription_plans where owner_id = $1 order by created_at, id`, ownerID)
 		},
 		func() error {
 			return load(ctx, s.pool, &snap.ReceiptClaims, `select `+receiptCols+` from receipt_claims
