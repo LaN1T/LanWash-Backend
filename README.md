@@ -50,7 +50,7 @@ internal/db      подключение, миграции, транзакции 
 | `YOOKASSA_SHOP_ID`, `YOOKASSA_SECRET_KEY` | ключи магазина ЮKassa (тестового или боевого) |
 | `YOOKASSA_SEND_RECEIPT`, `YOOKASSA_VAT_CODE` | данные для чека 54-ФЗ, если в магазине включены «Чеки от ЮKassa» |
 | `PAYMENTS_TEST_GATEWAY` | `true` — без ключей ЮKassa работает тестовая страница оплаты (деньги не списываются) |
-| `CORS_ORIGINS` | сайты через запятую, с которых браузер может звать API (анкета мойки на лендинге). По умолчанию lanwash.ru, www.lanwash.ru и GitHub Pages `mixelka75.github.io`, `lan1t.github.io` |
+| `CORS_ORIGINS` | сайты через запятую, с которых браузер может звать API (анкета мойки на лендинге и PWA). По умолчанию lanwash.ru, www.lanwash.ru, app.lanwash.ru и GitHub Pages `mixelka75.github.io`, `lan1t.github.io` |
 | `API_DOMAIN` | домен для Caddy, если включён профиль `caddy` |
 
 Какой способ оплаты работает:

@@ -41,6 +41,7 @@ type PaymentInput struct {
 	PlanID      string `json:"planId"`
 	OwnerID     string `json:"ownerId"`
 	NetworkName string `json:"networkName"`
+	Platform    string `json:"platform"` // web — вернуть пользователя в PWA после оплаты
 }
 
 // StartPayment проверяет условия покупки, создаёт платёж у провайдера и возвращает ссылку на страницу оплаты.
@@ -121,14 +122,21 @@ func (s *Service) StartPayment(ctx context.Context, a *Actor, in PaymentInput) (
 	if err != nil {
 		return Payment{}, err
 	}
+	returnURL := strings.TrimRight(s.cfg.PublicURL, "/") + "/pay/return/" + p.ID
+	if in.Platform == "web" {
+		returnURL += "?platform=web"
+	}
 	created, err := s.provider.Create(ctx, payments.CreateRequest{PaymentID: p.ID, Amount: p.Amount, Description: p.Description,
-		ReturnURL: strings.TrimRight(s.cfg.PublicURL, "/") + "/pay/return/" + p.ID, CustomerPhone: a.User.Phone})
+		ReturnURL: returnURL, CustomerPhone: a.User.Phone})
 	if err != nil {
 		s.log.Error("payment create", "payment", p.ID, "provider", p.Provider, "err", err)
 		_, _ = s.pool.Exec(ctx, `update payments set status = 'canceled', updated_at = $2 where id = $1`, p.ID, s.Now())
 		return Payment{}, &domain.Error{Status: 502, Message: "Не удалось создать платёж. Попробуйте позже"}
 	}
 	p.ConfirmationURL = created.ConfirmationURL
+	if in.Platform == "web" && s.provider.Name() == "test" {
+		p.ConfirmationURL += "?platform=web"
+	}
 	if _, err := s.pool.Exec(ctx, `update payments set provider_payment_id = $2, confirmation_url = $3, updated_at = $4 where id = $1`,
 		p.ID, created.ProviderID, created.ConfirmationURL, s.Now()); err != nil {
 		return Payment{}, err

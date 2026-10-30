@@ -2,15 +2,18 @@ package domain
 
 import (
 	"cmp"
+	"regexp"
 	"slices"
+	"strconv"
 )
 
 // Порт BookingAvailability.kt, VisitAccounting.kt и AppointmentSelection.kt.
 
-// AvailablePost возвращает первый свободный пост на интервал или 0, если все заняты.
+// AvailablePost возвращает первый свободный онлайн-пост или 0. Один пост остаётся для живой очереди, если мойка имеет несколько постов.
 func AvailablePost(wash Wash, appointments []Appointment, startAt int64, durationMinutes int) int {
 	endAt := startAt + int64(durationMinutes)*60_000
-	for post := 1; post <= wash.Posts; post++ {
+	onlinePosts := max(1, wash.Posts-1)
+	for post := 1; post <= onlinePosts; post++ {
 		busy := false
 		for _, a := range appointments {
 			if a.WashID == wash.ID && a.Post == post && a.Status != StatusCancelled && startAt < a.EndAt() && a.StartAt < endAt {
@@ -44,7 +47,30 @@ func SelectServices(services []Service, washID string, serviceIDs []string) ([]S
 	return selected, base == 1 && len(selected) == len(unique)
 }
 
-// AvailableSlots — начала часовых слотов 8:00–21:00 в день dayMs, где выбранные услуги помещаются до 22:00.
+var washHoursPattern = regexp.MustCompile(`^(\d{1,2}):(\d{2})\s*[–-]\s*(\d{1,2}):(\d{2})$`)
+
+func workingWindow(hours string, dayMs int64) (int64, int64) {
+	openAt, closesAt := AtHour(dayMs, 8), AtHour(dayMs, 22)
+	match := washHoursPattern.FindStringSubmatch(hours)
+	if match == nil {
+		return openAt, closesAt
+	}
+	openHour, _ := strconv.Atoi(match[1])
+	openMinute, _ := strconv.Atoi(match[2])
+	closeHour, _ := strconv.Atoi(match[3])
+	closeMinute, _ := strconv.Atoi(match[4])
+	if openHour > 23 || closeHour > 23 || openMinute > 59 || closeMinute > 59 {
+		return openAt, closesAt
+	}
+	openAt += int64(openHour*60+openMinute-8*60) * 60_000
+	closesAt += int64(closeHour*60+closeMinute-22*60) * 60_000
+	if closesAt <= openAt {
+		return AtHour(dayMs, 8), AtHour(dayMs, 22)
+	}
+	return openAt, closesAt
+}
+
+// AvailableSlots — 15-минутные слоты в часы работы мойки; визит должен закончиться не позже закрытия.
 func AvailableSlots(wash Wash, services []Service, appointments []Appointment, dayMs int64, serviceIDs []string, now int64) []int64 {
 	if !wash.Published || !wash.Open {
 		return nil
@@ -57,10 +83,9 @@ func AvailableSlots(wash Wash, services []Service, appointments []Appointment, d
 	for _, s := range selected {
 		duration += s.DurationMinutes
 	}
-	closesAt := AtHour(dayMs, 22)
+	openAt, closesAt := workingWindow(wash.Hours, dayMs)
 	var slots []int64
-	for hour := 8; hour < 22; hour++ {
-		start := AtHour(dayMs, hour)
+	for start := openAt; start < closesAt; start += 15 * 60_000 {
 		if start > now && start+int64(duration)*60_000 <= closesAt && AvailablePost(wash, appointments, start, duration) != 0 {
 			slots = append(slots, start)
 		}

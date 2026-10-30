@@ -62,7 +62,7 @@ func Load() (Config, error) {
 		AppSecret:           env("APP_SECRET", ""),
 		MediaDir:            env("MEDIA_DIR", "/data/media"),
 		TrustProxy:          flag("TRUST_PROXY"),
-		CORSOrigins:         list(env("CORS_ORIGINS", "https://lanwash.ru,https://www.lanwash.ru,https://mixelka75.github.io,https://lan1t.github.io")),
+		CORSOrigins:         list(env("CORS_ORIGINS", "https://lanwash.ru,https://www.lanwash.ru,https://app.lanwash.ru,https://mixelka75.github.io,https://lan1t.github.io")),
 		YooKassaShopID:      env("YOOKASSA_SHOP_ID", ""),
 		YooKassaSecretKey:   env("YOOKASSA_SECRET_KEY", ""),
 		YooKassaAPIURL:      env("YOOKASSA_API_URL", "https://api.yookassa.ru/v3"),

@@ -642,6 +642,10 @@ func renderPage(w http.ResponseWriter, status int, p page) {
 // handleReturnPage — сюда провайдер возвращает после оплаты; кнопка открывает приложение, а оно само проверит статус.
 func (s *Server) handleReturnPage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if r.URL.Query().Get("platform") == "web" {
+		http.Redirect(w, r, "https://app.lanwash.ru/payment/"+id, http.StatusSeeOther)
+		return
+	}
 	scheme, err := s.svc.ReturnScheme(r.Context(), id)
 	if err != nil {
 		renderPage(w, http.StatusNotFound, page{Title: "Платёж не найден", Text: "Вернитесь в приложение LanWash."})
@@ -680,5 +684,9 @@ func (s *Server) handleTestGatewayAction(w http.ResponseWriter, r *http.Request)
 		renderPage(w, http.StatusInternalServerError, page{Title: "Не получилось", Text: internalMessage})
 		return
 	}
-	http.Redirect(w, r, "/pay/return/"+id, http.StatusSeeOther)
+	returnURL := "/pay/return/" + id
+	if r.URL.Query().Get("platform") == "web" {
+		returnURL += "?platform=web"
+	}
+	http.Redirect(w, r, returnURL, http.StatusSeeOther)
 }

@@ -161,6 +161,7 @@
 1. `POST /v1/payments` с телом:
    - абонемент (клиент): `{kind: "subscription", planId}`; приложения до 1.4 присылают `ownerId` и покупают первый действующий абонемент сети;
    - подключение сети (владелец): `{kind: "network", networkName}`.
+   - веб-клиент дополнительно передаёт `platform: "web"`; тогда возврат ведёт на `https://app.lanwash.ru/payment/<id>`.
 
    Ответ: `{id, kind, status: "pending", amount, description, confirmationUrl, provider}`.
 2. Откройте `confirmationUrl` в Custom Tab:
