@@ -1,8 +1,6 @@
 package httpapi
 
 import (
-	"encoding/json"
-	"html/template"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,7 +10,6 @@ import (
 	"github.com/mixelka75/lanwash-backend/internal/app"
 	"github.com/mixelka75/lanwash-backend/internal/domain"
 	"github.com/mixelka75/lanwash-backend/internal/media"
-	"github.com/mixelka75/lanwash-backend/internal/payments"
 )
 
 type Config struct {
@@ -87,12 +84,8 @@ func New(svc *app.Service, cfg Config, log *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /v1/washes/{id}/reviews", s.auth(s.handleSubmitReview))
 	mux.HandleFunc("GET /v1/operations.csv", s.auth(s.handleExportCSV))
 
-	mux.HandleFunc("POST /v1/payments", s.auth(s.handleStartPayment))
-	mux.HandleFunc("GET /v1/payments/{id}", s.auth(s.handlePaymentStatus))
-	mux.HandleFunc("POST /v1/payments/yookassa/webhook", s.handleYooKassaWebhook)
-	mux.HandleFunc("GET /pay/return/{id}", s.handleReturnPage)
-	mux.HandleFunc("GET /pay/test/{id}", s.handleTestGatewayPage)
-	mux.HandleFunc("POST /pay/test/{id}", s.handleTestGatewayAction)
+	mux.HandleFunc("POST /v1/subscriptions/activate", s.auth(s.handleActivateSubscription))
+	mux.HandleFunc("POST /v1/networks/activate", s.auth(s.handleActivateNetwork))
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, domain.NotFound("Не найдено"))
@@ -567,126 +560,30 @@ func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, text)
 }
 
-func (s *Server) handleStartPayment(w http.ResponseWriter, r *http.Request) {
-	var in app.PaymentInput
+func (s *Server) handleActivateSubscription(w http.ResponseWriter, r *http.Request) {
+	var in app.ActivateSubscriptionInput
 	if err := decode(w, r, &in); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	p, err := s.svc.StartPayment(r.Context(), actorFrom(r), in)
+	subscription, err := s.svc.ActivateSubscription(r.Context(), actorFrom(r), in)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, p)
+	writeJSON(w, http.StatusCreated, subscription)
 }
 
-func (s *Server) handlePaymentStatus(w http.ResponseWriter, r *http.Request) {
-	p, err := s.svc.PaymentStatus(r.Context(), actorFrom(r), r.PathValue("id"))
+func (s *Server) handleActivateNetwork(w http.ResponseWriter, r *http.Request) {
+	var in app.ActivateNetworkInput
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	network, err := s.svc.ActivateNetwork(r.Context(), actorFrom(r), in)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, p)
-}
-
-// handleYooKassaWebhook отвечает 200, только когда уведомление обработано; иначе ЮKassa повторит его.
-func (s *Server) handleYooKassaWebhook(w http.ResponseWriter, r *http.Request) {
-	var n payments.Notification
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&n); err != nil {
-		writeError(w, domain.Invalid("Некорректное уведомление"))
-		return
-	}
-	if err := s.svc.HandleYooKassaNotification(r.Context(), n); err != nil {
-		s.log.Error("yookassa webhook", "event", n.Event, "err", err)
-		writeError(w, err)
-		return
-	}
-	ok(w)
-}
-
-var pageTemplate = template.Must(template.New("page").Parse(`<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{.Title}}</title>
-<style>
-body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#f4f6fb;color:#151a2d;display:flex;min-height:100vh;align-items:center;justify-content:center}
-main{box-sizing:border-box;background:#fff;border-radius:24px;padding:28px 24px;max-width:380px;width:calc(100% - 32px);box-shadow:0 8px 30px rgba(21,26,45,.08)}
-h1{font-size:22px;margin:0 0 8px}p{color:#5b6178;line-height:1.45;margin:0 0 16px}.sum{font-size:30px;font-weight:700;color:#151a2d;margin:8px 0 20px}
-.badge{display:inline-block;background:#fff4d6;color:#7a5600;border-radius:999px;padding:4px 12px;font-size:13px;margin-bottom:12px}
-button,a.btn{display:block;width:100%;box-sizing:border-box;border:0;border-radius:16px;padding:15px;font-size:16px;font-weight:600;text-align:center;text-decoration:none;cursor:pointer;margin-top:10px}
-.primary{background:#2f5bff;color:#fff}.ghost{background:#eef1f8;color:#151a2d}
-</style></head><body><main>
-{{if .Test}}<span class="badge">Тестовый платёж — деньги не списываются</span>{{end}}
-<h1>{{.Title}}</h1><p>{{.Text}}</p>
-{{if .Amount}}<div class="sum">{{.Amount}} ₽</div>{{end}}
-{{if .Test}}<form method="post"><button class="primary" name="action" value="succeed">Оплатить</button>
-<button class="ghost" name="action" value="cancel">Отказаться</button></form>{{end}}
-{{if .AppURL}}<a class="btn primary" href="{{.AppURL}}">Вернуться в приложение</a>{{end}}
-</main></body></html>`))
-
-type page struct {
-	Title, Text string
-	Amount      int
-	Test        bool
-	AppURL      template.URL
-}
-
-func renderPage(w http.ResponseWriter, status int, p page) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
-	w.WriteHeader(status)
-	_ = pageTemplate.Execute(w, p)
-}
-
-// handleReturnPage — сюда провайдер возвращает после оплаты; кнопка открывает приложение, а оно само проверит статус.
-func (s *Server) handleReturnPage(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if r.URL.Query().Get("platform") == "web" {
-		http.Redirect(w, r, "https://app.lanwash.ru/payment/"+id, http.StatusSeeOther)
-		return
-	}
-	scheme, err := s.svc.ReturnScheme(r.Context(), id)
-	if err != nil {
-		renderPage(w, http.StatusNotFound, page{Title: "Платёж не найден", Text: "Вернитесь в приложение LanWash."})
-		return
-	}
-	renderPage(w, http.StatusOK, page{Title: "Возвращаемся в приложение", Text: "Статус оплаты обновится в приложении через несколько секунд.",
-		AppURL: template.URL(scheme + "://payment/" + id)})
-}
-
-func (s *Server) handleTestGatewayPage(w http.ResponseWriter, r *http.Request) {
-	p, err := s.svc.TestGatewayPayment(r.Context(), r.PathValue("id"))
-	if err != nil {
-		renderPage(w, http.StatusNotFound, page{Title: "Платёж не найден", Text: "Вернитесь в приложение и попробуйте ещё раз."})
-		return
-	}
-	if p.Status != string(payments.Pending) {
-		s.handleReturnPage(w, r)
-		return
-	}
-	renderPage(w, http.StatusOK, page{Title: "Оплата LanWash", Text: p.Description, Amount: p.Amount, Test: true})
-}
-
-func (s *Server) handleTestGatewayAction(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if _, err := s.svc.TestGatewayPayment(r.Context(), id); err != nil {
-		renderPage(w, http.StatusNotFound, page{Title: "Платёж не найден", Text: "Вернитесь в приложение и попробуйте ещё раз."})
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
-	status := payments.Canceled
-	if r.FormValue("action") == "succeed" {
-		status = payments.Succeeded
-	}
-	if err := s.svc.ApplyPayment(r.Context(), id, status); err != nil {
-		s.log.Error("test gateway", "payment", id, "err", err)
-		renderPage(w, http.StatusInternalServerError, page{Title: "Не получилось", Text: internalMessage})
-		return
-	}
-	returnURL := "/pay/return/" + id
-	if r.URL.Query().Get("platform") == "web" {
-		returnURL += "?platform=web"
-	}
-	http.Redirect(w, r, returnURL, http.StatusSeeOther)
+	writeJSON(w, http.StatusCreated, network)
 }

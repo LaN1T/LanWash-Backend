@@ -92,8 +92,9 @@
 | --- | --- | --- |
 | `POST /v1/appointments/{id}/arrival` | `{arrived}` | `Appointment`; `false` снимает ошибочную отметку |
 | `POST /v1/appointments/{id}/complete` | `{paymentChannel, expectedMoneyPaid?, expectedQuote?}` | `Appointment` |
-| `GET /v1/clients/{id}` | — | `{users, bonusLots, subscriptions, appointments}` — клиент по личному QR, его бонусы и абонементы в сети |
+| `GET /v1/clients/{id}` | — | `{users, bonusLots, subscriptions, appointments, plans}` — клиент по личному QR и условия продажи |
 | `POST /v1/walk-ins` | `{clientId, serviceIds, bonusSpend, paymentChannel, subscriptionId?}` | `Appointment` с `walkIn = true` и начисленным кешбэком |
+| `POST /v1/subscriptions/activate` | `{clientId, planId, requestId, paymentChannel}` | `Subscription`; продажа кассиром после оплаты на месте, повторный `requestId` не создаёт дубликат |
 | `POST /v1/receipts/{id}/decision` | `{approve}` | `{ok}` |
 
 - `paymentChannel` принимает значения `CASHIER`, `CASH`, `CASHIER_CARD`; для записи по абонементу канал не нужен.
@@ -110,6 +111,7 @@
 | `POST /v1/washes/{id}/services` | `{name, description, price, durationMinutes, extra}` | `Service` |
 | `PATCH /v1/services/{id}` | `{name, description, price, durationMinutes, extra, enabled}` | `{ok}` |
 | `PUT /v1/loyalty-rules` | `{cashbackPercent, maxSpendPercent, validityDays}` | `{ok}` |
+| `POST /v1/networks/activate` | `{name}` | `WashNetwork`; бесплатное подключение сети владельцем при двух и более опубликованных мойках |
 | `POST /v1/subscription-plans` | `{title, visits, price, validityDays, maxVisitTotal}` | `SubscriptionPlan` |
 | `PATCH /v1/subscription-plans/{id}` | `{title, visits, price, validityDays, maxVisitTotal, active}` | `SubscriptionPlan`; `active = false` снимает с продажи |
 | `POST /v1/washes/{id}/employees` | `{name, position, phone}` | `Employee` с `temporaryPassword` |
@@ -158,21 +160,4 @@
 
 ## Оплата
 
-1. `POST /v1/payments` с телом:
-   - абонемент (клиент): `{kind: "subscription", planId}`; приложения до 1.4 присылают `ownerId` и покупают первый действующий абонемент сети;
-   - подключение сети (владелец): `{kind: "network", networkName}`.
-   - веб-клиент дополнительно передаёт `platform: "web"`; тогда возврат ведёт на `https://app.lanwash.ru/payment/<id>`.
-
-   Ответ: `{id, kind, status: "pending", amount, description, confirmationUrl, provider}`.
-2. Откройте `confirmationUrl` в Custom Tab:
-   - ЮKassa — её страница оплаты;
-   - тестовый шлюз — `/pay/test/{id}` с кнопками «Оплатить» и «Отказаться».
-3. После оплаты страница `/pay/return/{id}` предлагает вернуться в приложение по ссылке `ru.lanwash.app://payment/{id}` или `ru.lanwash.business://payment/{id}`.
-4. `GET /v1/payments/{id}` возвращает статус: `pending`, `succeeded` или `canceled`. При `succeeded` в `resultId` будет id абонемента или сети; после этого обновите снимок.
-
-Сервер узнаёт результат оплаты тремя путями:
-- вебхук ЮKassa `POST /v1/payments/yookassa/webhook`;
-- запрос статуса из приложения;
-- фоновая проверка свежих платежей раз в 30 секунд.
-
-Абонемент выдаётся ровно один раз, в одной транзакции со сменой статуса.
+Онлайн-оплаты нет. Кассир подтверждает полученные на мойке деньги через `complete` или `walk-ins`. Абонемент продаёт кассир через `POST /v1/subscriptions/activate` после личного QR клиента. Подключение сети владельцем через `POST /v1/networks/activate` бесплатно.

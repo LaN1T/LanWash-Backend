@@ -17,7 +17,6 @@ import (
 	"github.com/mixelka75/lanwash-backend/internal/db"
 	"github.com/mixelka75/lanwash-backend/internal/httpapi"
 	"github.com/mixelka75/lanwash-backend/internal/media"
-	"github.com/mixelka75/lanwash-backend/internal/payments"
 )
 
 func main() {
@@ -25,18 +24,6 @@ func main() {
 	if err := run(log); err != nil {
 		log.Error("stopped", "err", err)
 		os.Exit(1)
-	}
-}
-
-func provider(cfg config.Config) payments.Provider {
-	switch {
-	case cfg.YooKassaEnabled():
-		return &payments.YooKassa{ShopID: cfg.YooKassaShopID, SecretKey: cfg.YooKassaSecretKey, BaseURL: cfg.YooKassaAPIURL,
-			SendReceipt: cfg.YooKassaSendReceipt, VatCode: cfg.YooKassaVatCode}
-	case cfg.TestGateway:
-		return payments.TestGateway{PublicURL: cfg.PublicURL}
-	default:
-		return payments.Disabled{}
 	}
 }
 
@@ -60,9 +47,8 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	pay := provider(cfg)
-	svc := app.New(pool, box, &media.Store{Dir: cfg.MediaDir}, pay, app.Config{PublicURL: cfg.PublicURL}, log)
-	log.Info("starting", "addr", cfg.ListenAddr, "payments", pay.Name())
+	svc := app.New(pool, box, &media.Store{Dir: cfg.MediaDir}, app.Config{}, log)
+	log.Info("starting", "addr", cfg.ListenAddr)
 
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)

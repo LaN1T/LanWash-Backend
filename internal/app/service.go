@@ -14,7 +14,6 @@ import (
 	"github.com/mixelka75/lanwash-backend/internal/db"
 	"github.com/mixelka75/lanwash-backend/internal/domain"
 	"github.com/mixelka75/lanwash-backend/internal/media"
-	"github.com/mixelka75/lanwash-backend/internal/payments"
 )
 
 type App string
@@ -45,34 +44,26 @@ type Actor struct {
 }
 
 type Config struct {
-	PublicURL     string // https://api.example.ru — для ссылок на оплату и возврат
-	SessionTTL    time.Duration
-	PaymentWindow time.Duration // сколько ждать оплату, прежде чем перестать опрашивать провайдера
+	SessionTTL time.Duration
 }
 
 type Service struct {
-	pool     *pgxpool.Pool
-	box      *auth.Box
-	media    *media.Store
-	provider payments.Provider
-	cfg      Config
-	log      *slog.Logger
+	pool  *pgxpool.Pool
+	box   *auth.Box
+	media *media.Store
+	cfg   Config
+	log   *slog.Logger
 	// Now — текущее время в миллисекундах; подменяется в тестах.
 	Now func() int64
 }
 
-func New(pool *pgxpool.Pool, box *auth.Box, store *media.Store, provider payments.Provider, cfg Config, log *slog.Logger) *Service {
+func New(pool *pgxpool.Pool, box *auth.Box, store *media.Store, cfg Config, log *slog.Logger) *Service {
 	if cfg.SessionTTL == 0 {
 		cfg.SessionTTL = 90 * 24 * time.Hour
 	}
-	if cfg.PaymentWindow == 0 {
-		cfg.PaymentWindow = 2 * time.Hour
-	}
-	return &Service{pool: pool, box: box, media: store, provider: provider, cfg: cfg, log: log,
+	return &Service{pool: pool, box: box, media: store, cfg: cfg, log: log,
 		Now: func() int64 { return time.Now().UnixMilli() }}
 }
-
-func (s *Service) Provider() payments.Provider { return s.provider }
 
 // write выполняет мутацию в транзакции после обслуживания данных (как SnapshotMaintenance.refresh перед транзакцией в Kotlin).
 func (s *Service) write(ctx context.Context, fn func(tx pgx.Tx, now int64) error) error {
@@ -233,7 +224,6 @@ func (s *Service) Maintain(ctx context.Context) error {
 		return err
 	}
 	s.cleanupMedia(ctx, now)
-	s.pollPendingPayments(ctx, now)
 	return nil
 }
 

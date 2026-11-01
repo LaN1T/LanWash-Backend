@@ -19,13 +19,6 @@ type Config struct {
 	TrustProxy  bool
 	// CORSOrigins — сайты, с которых браузер может звать API (анкета подключения мойки на лендинге).
 	CORSOrigins []string
-
-	YooKassaShopID      string
-	YooKassaSecretKey   string
-	YooKassaAPIURL      string
-	YooKassaSendReceipt bool
-	YooKassaVatCode     int
-	TestGateway         bool
 }
 
 func env(key, fallback string) string {
@@ -51,24 +44,14 @@ func list(v string) []string {
 }
 
 func Load() (Config, error) {
-	vat, err := strconv.Atoi(env("YOOKASSA_VAT_CODE", "1"))
-	if err != nil || vat < 1 || vat > 12 {
-		return Config{}, errors.New("YOOKASSA_VAT_CODE: код ставки НДС ЮKassa от 1 до 12")
-	}
 	c := Config{
-		ListenAddr:          env("LISTEN_ADDR", ":8080"),
-		DatabaseURL:         env("DATABASE_URL", ""),
-		PublicURL:           strings.TrimRight(env("PUBLIC_URL", ""), "/"),
-		AppSecret:           env("APP_SECRET", ""),
-		MediaDir:            env("MEDIA_DIR", "/data/media"),
-		TrustProxy:          flag("TRUST_PROXY"),
-		CORSOrigins:         list(env("CORS_ORIGINS", "https://lanwash.ru,https://www.lanwash.ru,https://app.lanwash.ru,https://mixelka75.github.io,https://lan1t.github.io")),
-		YooKassaShopID:      env("YOOKASSA_SHOP_ID", ""),
-		YooKassaSecretKey:   env("YOOKASSA_SECRET_KEY", ""),
-		YooKassaAPIURL:      env("YOOKASSA_API_URL", "https://api.yookassa.ru/v3"),
-		YooKassaSendReceipt: flag("YOOKASSA_SEND_RECEIPT"),
-		YooKassaVatCode:     vat,
-		TestGateway:         flag("PAYMENTS_TEST_GATEWAY"),
+		ListenAddr:  env("LISTEN_ADDR", ":8080"),
+		DatabaseURL: env("DATABASE_URL", ""),
+		PublicURL:   strings.TrimRight(env("PUBLIC_URL", ""), "/"),
+		AppSecret:   env("APP_SECRET", ""),
+		MediaDir:    env("MEDIA_DIR", "/data/media"),
+		TrustProxy:  flag("TRUST_PROXY"),
+		CORSOrigins: list(env("CORS_ORIGINS", "https://lanwash.ru,https://www.lanwash.ru,https://app.lanwash.ru,https://mixelka75.github.io,https://lan1t.github.io")),
 	}
 	if c.DatabaseURL == "" {
 		return c, errors.New("DATABASE_URL не задан")
@@ -80,11 +63,5 @@ func Load() (Config, error) {
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return c, fmt.Errorf("PUBLIC_URL должен быть адресом сервера, например https://api.example.ru")
 	}
-	if (c.YooKassaShopID == "") != (c.YooKassaSecretKey == "") {
-		return c, errors.New("для ЮKassa нужны оба значения: YOOKASSA_SHOP_ID и YOOKASSA_SECRET_KEY")
-	}
 	return c, nil
 }
-
-// YooKassaEnabled — заданы ли ключи магазина.
-func (c Config) YooKassaEnabled() bool { return c.YooKassaShopID != "" }

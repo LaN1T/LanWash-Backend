@@ -453,15 +453,16 @@ func (s *Service) CompleteWalkIn(ctx context.Context, a *Actor, in WalkInInput) 
 
 // ClientCard — то, что нужно кассиру для визита без записи.
 type ClientCard struct {
-	Users         []domain.User         `json:"users"`
-	BonusLots     []domain.BonusLot     `json:"bonusLots"`
-	Subscriptions []domain.Subscription `json:"subscriptions"`
-	Appointments  []domain.Appointment  `json:"appointments"`
+	Users         []domain.User             `json:"users"`
+	BonusLots     []domain.BonusLot         `json:"bonusLots"`
+	Subscriptions []domain.Subscription     `json:"subscriptions"`
+	Appointments  []domain.Appointment      `json:"appointments"`
+	Plans         []domain.SubscriptionPlan `json:"plans"`
 }
 
 // ClientCard — данные клиента для визита без записи: имя, бонусы и абонементы в сети сотрудника, активные записи (для резерва бонусов).
 func (s *Service) ClientCard(ctx context.Context, a *Actor, clientID string) (ClientCard, error) {
-	card := ClientCard{Users: []domain.User{}, BonusLots: []domain.BonusLot{}, Subscriptions: []domain.Subscription{}, Appointments: []domain.Appointment{}}
+	card := ClientCard{Users: []domain.User{}, BonusLots: []domain.BonusLot{}, Subscriptions: []domain.Subscription{}, Appointments: []domain.Appointment{}, Plans: []domain.SubscriptionPlan{}}
 	if err := requireRole(a, domain.RoleEmployee); err != nil {
 		return card, err
 	}
@@ -485,8 +486,11 @@ func (s *Service) ClientCard(ctx context.Context, a *Actor, clientID string) (Cl
 		and expires_at > $3 and remaining_visits > 0`, clientID, ownerID, now); err != nil {
 		return card, err
 	}
-	err := load(ctx, s.pool, &card.Appointments, `select `+appointmentCols+` from appointments a where a.user_id = $1 and a.status = 'EXPECTED'
-		and a.start_at >= $2 and a.wash_id in (select id from washes where owner_id = $3)`, clientID, domain.StartOfDay(now), ownerID)
+	if err := load(ctx, s.pool, &card.Appointments, `select `+appointmentCols+` from appointments a where a.user_id = $1 and a.status = 'EXPECTED'
+		and a.start_at >= $2 and a.wash_id in (select id from washes where owner_id = $3)`, clientID, domain.StartOfDay(now), ownerID); err != nil {
+		return card, err
+	}
+	err := load(ctx, s.pool, &card.Plans, `select `+planCols+` from subscription_plans where owner_id = $1 and active order by price, created_at`, ownerID)
 	return card, err
 }
 

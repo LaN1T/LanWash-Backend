@@ -374,6 +374,3 @@ type Snapshot struct {
 	Plans            []SubscriptionPlan `json:"subscriptionPlans"`
 	CurrentUserID    *string            `json:"currentUserId"`
 }
-
-// NetworkPrice — стоимость подключения сети: 1999 ₽ + 999 ₽ за каждую мойку сверх первой.
-func NetworkPrice(washCount int) int { return 1999 + 999*(washCount-1) }

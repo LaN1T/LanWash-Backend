@@ -28,7 +28,6 @@ import (
 	"github.com/mixelka75/lanwash-backend/internal/domain"
 	"github.com/mixelka75/lanwash-backend/internal/httpapi"
 	"github.com/mixelka75/lanwash-backend/internal/media"
-	"github.com/mixelka75/lanwash-backend/internal/payments"
 )
 
 type env struct {
@@ -41,7 +40,7 @@ type env struct {
 // 10:00 по Москве — записи на сегодня можно создать на 12:00 и подтвердить.
 var start = time.Date(2026, 11, 2, 10, 0, 0, 0, domain.Zone).UnixMilli()
 
-func setup(t *testing.T, provider func(publicURL string) payments.Provider) *env {
+func setup(t *testing.T) *env {
 	base := os.Getenv("TEST_DATABASE_URL")
 	if base == "" {
 		t.Skip("TEST_DATABASE_URL не задан")
@@ -81,14 +80,10 @@ func setup(t *testing.T, provider func(publicURL string) payments.Provider) *env
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.ServeHTTP(w, r) }))
 	t.Cleanup(srv.Close)
 	e.url = srv.URL
-	e.svc = app.New(pool, box, &media.Store{Dir: t.TempDir()}, provider(srv.URL), app.Config{PublicURL: srv.URL}, log)
+	e.svc = app.New(pool, box, &media.Store{Dir: t.TempDir()}, app.Config{}, log)
 	e.svc.Now = e.clock.Load
 	handler = httpapi.New(e.svc, httpapi.Config{}, log)
 	return e
-}
-
-func testGateway(publicURL string) payments.Provider {
-	return payments.TestGateway{PublicURL: publicURL}
 }
 
 // call отправляет JSON и декодирует ответ в out; возвращает HTTP-код.
@@ -240,7 +235,7 @@ func (e *env) book(w world, hour int, services []string, bonus int) domain.Appoi
 
 // Основной сценарий: запись → кассир подтверждает → кешбэк; затем списание бонусов и чек с фото.
 func TestVisitEarnsAndSpendsBonuses(t *testing.T) {
-	e := setup(t, testGateway)
+	e := setup(t)
 	w := e.onboard()
 
 	first := e.book(w, 12, []string{w.baseService, w.extra}, 0)
@@ -287,28 +282,27 @@ func TestVisitEarnsAndSpendsBonuses(t *testing.T) {
 	}
 }
 
-// Абонемент через тестовый шлюз, затем запись по нему.
+// Абонемент продаёт кассир после личного QR, затем клиент использует его при записи.
 func TestSubscriptionPurchaseAndUse(t *testing.T) {
-	e := setup(t, testGateway)
+	e := setup(t)
 	w := e.onboard()
-
-	var p app.Payment
-	e.must(http.MethodPost, "/v1/payments", w.client, map[string]string{"kind": "subscription", "ownerId": w.ownerID}, &p)
-	if p.Amount != 3000 || !strings.Contains(p.ConfirmationURL, "/pay/test/") {
-		t.Fatalf("payment: %+v", p)
+	clientSnapshot := e.snapshot(w.client)
+	clientID := clientSnapshot.Users[0].ID
+	planID := clientSnapshot.Plans[0].ID
+	input := map[string]any{"clientId": clientID, "planId": planID, "requestId": "subscription-test-sale", "paymentChannel": "CASH"}
+	if code := e.call(http.MethodPost, "/v1/subscriptions/activate", w.client, input, nil); code != http.StatusForbidden {
+		t.Fatalf("client activated subscription: HTTP %d", code)
 	}
-	resp, err := http.PostForm(p.ConfirmationURL, url.Values{"action": {"succeed"}})
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("test gateway: %v", err)
-	}
-	resp.Body.Close()
-	e.must(http.MethodGet, "/v1/payments/"+p.ID, w.client, nil, &p)
-	if p.Status != "succeeded" || p.ResultID == nil {
-		t.Fatalf("payment status: %+v", p)
+	var sub domain.Subscription
+	e.must(http.MethodPost, "/v1/subscriptions/activate", w.employee, input, &sub)
+	var repeated domain.Subscription
+	e.must(http.MethodPost, "/v1/subscriptions/activate", w.employee, input, &repeated)
+	if repeated.ID != sub.ID || len(e.snapshot(w.client).Subscriptions) != 1 {
+		t.Fatalf("duplicate manual sale: %+v %+v", sub, repeated)
 	}
 
 	appt := e.book(w, 12, []string{w.baseService}, 0)
-	e.must(http.MethodPost, "/v1/appointments/"+appt.ID+"/subscription", w.client, map[string]string{"subscriptionId": *p.ResultID}, nil)
+	e.must(http.MethodPost, "/v1/appointments/"+appt.ID+"/subscription", w.client, map[string]string{"subscriptionId": sub.ID}, nil)
 	e.must(http.MethodPost, "/v1/appointments/"+appt.ID+"/complete", w.employee, map[string]any{"expectedMoneyPaid": 0}, nil)
 	client := e.snapshot(w.client)
 	if len(client.Subscriptions) != 1 || client.Subscriptions[0].RemainingVisits != 9 {
@@ -318,7 +312,7 @@ func TestSubscriptionPurchaseAndUse(t *testing.T) {
 
 // Права: чужие роли и приложения отсекаются, чужие данные не видны, отключённый сотрудник теряет доступ.
 func TestAccessControl(t *testing.T) {
-	e := setup(t, testGateway)
+	e := setup(t)
 	w := e.onboard()
 	appt := e.book(w, 12, []string{w.baseService}, 0)
 
@@ -350,7 +344,7 @@ func TestAccessControl(t *testing.T) {
 
 // Заезд в бокс, неявка, запись на завтра, визит без записи, отзыв, свой абонемент и выданный пароль сотрудника.
 func TestVisitFlowAndOwnerSettings(t *testing.T) {
-	e := setup(t, testGateway)
+	e := setup(t)
 	w := e.onboard()
 	ctx := context.Background()
 	clientID := e.snapshot(w.client).Users[0].ID
@@ -428,17 +422,12 @@ func TestVisitFlowAndOwnerSettings(t *testing.T) {
 	if got := len(e.snapshot(w.client).Plans); got != 2 { // ещё «10 базовых моек» из старой цены в правилах
 		t.Fatalf("client sees %d plans", got)
 	}
-	var p app.Payment
-	e.must(http.MethodPost, "/v1/payments", w.client, map[string]string{"kind": "subscription", "planId": plan.ID}, &p)
-	resp, err := http.PostForm(p.ConfirmationURL, url.Values{"action": {"succeed"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	e.must(http.MethodGet, "/v1/payments/"+p.ID, w.client, nil, &p)
+	var sub domain.Subscription
+	e.must(http.MethodPost, "/v1/subscriptions/activate", w.employee, map[string]any{"clientId": clientID, "planId": plan.ID,
+		"requestId": "subscription-custom-plan-sale", "paymentChannel": "CASHIER_CARD"}, &sub)
 	subs := e.snapshot(w.client).Subscriptions
-	if p.Amount != 2500 || len(subs) != 1 || subs[0].TotalVisits != 5 || subs[0].MaxVisitTotal != 1000 || subs[0].Title != "5 комплексных" {
-		t.Fatalf("plan purchase: %+v %+v", p, subs)
+	if len(subs) != 1 || subs[0].TotalVisits != 5 || subs[0].MaxVisitTotal != 1000 || subs[0].Title != "5 комплексных" {
+		t.Fatalf("plan purchase: %+v", subs)
 	}
 
 	// Пароль сотрудника придумывает сервер, владелец видит его, пока сотрудник не сменит пароль.
@@ -455,5 +444,28 @@ func TestVisitFlowAndOwnerSettings(t *testing.T) {
 		if emp.ID == employee.ID && emp.TemporaryPassword != "" {
 			t.Fatal("temporary password still shown after change")
 		}
+	}
+}
+
+func TestNetworkActivationIsFreeForOwner(t *testing.T) {
+	e := setup(t)
+	w := e.onboard()
+	if code := e.call(http.MethodPost, "/v1/networks/activate", w.owner, map[string]string{"name": "Чистый город"}, nil); code != http.StatusBadRequest {
+		t.Fatalf("network with one wash: HTTP %d", code)
+	}
+	var application domain.WashApplication
+	e.must(http.MethodPost, "/v1/wash-applications", w.owner, map[string]any{
+		"washName": "Чистый кузов · Второй", "address": "Москва, ул. Тестовая, 2", "posts": 2,
+		"services": []map[string]any{{"name": "Комплексная", "price": 700, "durationMinutes": 60}}}, &application)
+	lat, lon := 55.76, 37.63
+	e.must(http.MethodPost, "/v1/wash-applications/"+application.ID+"/decision", w.admin,
+		map[string]any{"approve": true, "latitude": lat, "longitude": lon}, nil)
+	if code := e.call(http.MethodPost, "/v1/networks/activate", w.client, map[string]string{"name": "Чистый город"}, nil); code != http.StatusForbidden {
+		t.Fatalf("client activated network: HTTP %d", code)
+	}
+	var network domain.WashNetwork
+	e.must(http.MethodPost, "/v1/networks/activate", w.owner, map[string]string{"name": "Чистый город"}, &network)
+	if !network.Active || network.Price != 0 || network.WashCount != 2 {
+		t.Fatalf("network: %+v", network)
 	}
 }
