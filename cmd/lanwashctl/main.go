@@ -17,6 +17,7 @@ import (
 	"github.com/mixelka75/lanwash-backend/internal/app"
 	"github.com/mixelka75/lanwash-backend/internal/auth"
 	"github.com/mixelka75/lanwash-backend/internal/db"
+	"github.com/mixelka75/lanwash-backend/internal/payments"
 )
 
 func main() {
@@ -63,7 +64,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		svc := app.New(pool, box, nil, app.Config{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		svc := app.New(pool, box, nil, payments.Disabled{}, app.Config{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		user, err := svc.CreateAdmin(ctx, *name, *phone, strings.TrimRight(line, "\r\n"))
 		if err != nil {
 			return err

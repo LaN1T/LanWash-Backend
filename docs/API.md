@@ -9,7 +9,7 @@
 
 ## Авторизация
 
-`Authorization: Bearer <token>`. Токен выдают регистрация и вход. Сессия живёт 90 дней с последнего запроса.
+`Authorization: Bearer <token>`. Токен выдают регистрация и вход. Сессия живёт 90 дней с последнего запроса, но не дольше года с момента входа.
 
 Ответ `401` значит, что нужно войти заново:
 - сессия истекла;
@@ -19,6 +19,20 @@
 Поле `app` отделяет приложения:
 - `client` — LanWash, роль `CLIENT`;
 - `business` — LanWash Бизнес, роли `OWNER`, `EMPLOYEE` и `ADMIN`.
+
+### Веб-приложение: сессия в cookie
+
+Браузеру токен не нужен: с `cookie: true` в теле `POST /v1/auth/register` или `POST /v1/auth/login` сервер ставит cookie сессии, а в ответе вместо `token` возвращает `csrfToken`.
+
+- Cookie `lw_session`: `HttpOnly`, `SameSite=Strict`, `Path=/v1/`, `Secure`, если `PUBLIC_URL` — https. Скрипты страницы её не видят.
+- Каждый изменяющий запрос (`POST`, `PUT`, `PATCH`, `DELETE`) с cookie-сессией должен нести заголовок `X-CSRF-Token: <csrfToken>`, иначе `403`. Токен привязан к сессии.
+- После перезагрузки страницы `GET /v1/session` → `{user, csrfToken}`; `401` — нужно войти.
+- `POST /v1/auth/logout` закрывает сессию и стирает cookie.
+- Cookie работает только на том же домене, что и API (`app.lanwash.ru/v1` через nginx). CORS для чужих сайтов отдаётся без `credentials`.
+- Запрос с заголовком `Authorization` обрабатывается как раньше, без CSRF.
+- Вход и регистрация с `cookie: true` принимаются только с `Content-Type: application/json`: HTML-форма другого сайта не может войти в браузере пользователя в чужой аккаунт.
+
+**Лимиты попыток.** Вход — 30 запросов в минуту с адреса; после 10 неверных паролей подряд для пары «телефон + адрес» и 30 для телефона — `429` на 15 минут; верный вход сбрасывает счётчик пары. Регистрация — 10 в час с адреса, смена пароля — 10 за 15 минут, правка профиля — 20 в час, записи, чеки и платежи — 30, 20 и 20 в час на пользователя. Адрес IPv6 считается по сети /64.
 
 ## Ошибки
 
@@ -31,8 +45,13 @@
 | 403 | действие недоступно роли или чужой мойке |
 | 404 | объект не найден |
 | 409 | данные изменились: сумма к оплате, бонусы. Откройте экран заново |
-| 429 | слишком много попыток |
+| 410 | одноразовые данные уже получены или устарели: временный пароль владельца, QR клиента |
+| 429 | слишком много попыток или исчерпана дневная квота фото |
 | 502 | платёжный провайдер не ответил |
+| 503 | сервер перегружен входами: проверка пароля ждёт очереди дольше 10 секунд, повторите позже |
+| 507 | на сервере заканчивается место для фото |
+
+Ответы с персональными данными идут с `Cache-Control: no-store`. На все ответы `/v1` сервер ставит `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` и `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`.
 
 ## Аккаунт
 
@@ -42,7 +61,8 @@
 | `POST /v1/auth/login` | `{app, phone, password, userId?}` | `{token, user}` или `{accounts: [User]}` |
 | `POST /v1/auth/logout` | — | `{ok}` |
 | `PATCH /v1/me` | `{name, phone}` | `User` |
-| `POST /v1/me/password` | `{currentPassword, newPassword}` | `{ok}`, остальные сессии закрываются |
+| `POST /v1/me/password` | `{currentPassword, newPassword}` | `{ok}`, остальные сессии закрываются, личный QR клиента меняется |
+| `GET /v1/session` | — | `{user, csrfToken?}` — кто вошёл; `csrfToken` только для cookie-сессии |
 
 `accounts` в ответе входа значит, что пароль подошёл к нескольким аккаунтам этого приложения, например владелец и сотрудник с одним телефоном. Повторите вход с выбранным `userId`.
 
@@ -65,6 +85,26 @@
 
 `freePosts` считается на сервере на момент запроса. Рейтинг и число отзывов считаются по отзывам.
 
+### Опрос снимка: ETag
+
+Приложения опрашивают снимок раз в 30 секунд. Ответ несёт `ETag`; клиент хранит его и шлёт в `If-None-Match`. Если данные не менялись, ответ — `304` без тела, и экран обновлять не нужно. Кэш браузера не используется (`no-store`), ETag хранит само приложение.
+
+### Объём снимка и история
+
+История в снимке ограничена последними 365 днями и количеством: клиенту — до 1000 записей и 1000 операций, владельцу — до 5000. Ожидающие записи, бонусы с остатком, непроверенные чеки, нерешённые заявки и жалобы приходят всегда, независимо от давности.
+
+Более старое листается постранично:
+
+| Метод | Ответ |
+| --- | --- |
+| `GET /v1/history/operations?before=<ms>&limit=<n>` | `{items: [WalletOperation], next}`; клиенту — свои операции, владельцу — операции сети |
+| `GET /v1/history/appointments?before=<ms>&limit=<n>` | `{items: [Appointment], next}`; клиенту — свои записи, владельцу — записи его моек, сотруднику — записи своей мойки |
+
+- Новые сверху; без `before` — с самых свежих (для записей — включая будущие).
+- `limit` по умолчанию 50, не больше 200.
+- Следующая страница — с `before = next`. `next = null` — дальше ничего нет.
+- Записи с одинаковым временем на границе страницы приходят целиком, поэтому страница может быть чуть больше `limit`; ничего не теряется и не повторяется.
+
 ### Статусы записи
 
 - `arrivedAt` — когда сотрудник отметил «Заехал в бокс».
@@ -79,12 +119,18 @@
 | `POST /v1/cars` | `{brand, model, plate, region}` | `Car` |
 | `POST /v1/cars/{id}/default` | — | `{ok}` |
 | `DELETE /v1/cars/{id}` | — | `{ok}` |
-| `POST /v1/appointments` | `{washId, carId, serviceIds, startAt, bonusSpend}` | `Appointment` |
+| `POST /v1/appointments` | `{washId, carId, serviceIds, startAt, bonusSpend}` | `Appointment`; не дальше 14 дней вперёд, не больше 10 предстоящих записей |
 | `POST /v1/appointments/{id}/cancel` | — | `{ok}`; отменить может клиент или мойка |
 | `POST /v1/appointments/{id}/subscription` | `{subscriptionId}`; пустая строка — оплата на мойке | `Appointment` |
-| `POST /v1/receipts` | `{washId, amount, photoMediaId?}` | `ReceiptClaim` |
+| `POST /v1/receipts` | `{washId, amount, photoMediaId?}` | `ReceiptClaim`; не больше 3 непроверенных чеков в одной мойке и 10 чеков в сутки |
+| `GET /v1/me/client-pass` | — | `{code, validUntil}` — личный QR для кассы на сегодня |
 | `GET /v1/washes/{id}/reviews` | — | `[Review]`, новые сверху; `userId` заполнен только у своего отзыва |
 | `POST /v1/washes/{id}/reviews` | `{rating, text}` | `Review`; только после оплаченного визита или принятого чека в этой мойке, повторный отзыв заменяет прежний |
+
+**Личный QR клиента** меняется каждые сутки в полночь по Москве и после смены пароля.
+- Код вычисляется сервером из аккаунта, поэтому на всех устройствах (Android и веб) он одинаковый.
+- Хранить код на устройстве не нужно: приложение запрашивает его при открытии экрана и заново после `validUntil` (начало следующих суток, ms).
+- Вчерашний код касса принимает ещё 15 минут после полуночи.
 
 ## Мойка: сотрудник
 
@@ -92,15 +138,17 @@
 | --- | --- | --- |
 | `POST /v1/appointments/{id}/arrival` | `{arrived}` | `Appointment`; `false` снимает ошибочную отметку |
 | `POST /v1/appointments/{id}/complete` | `{paymentChannel, expectedMoneyPaid?, expectedQuote?}` | `Appointment` |
-| `GET /v1/clients/{id}` | — | `{users, bonusLots, subscriptions, appointments, plans}` — клиент по личному QR и условия продажи |
-| `POST /v1/walk-ins` | `{clientId, serviceIds, bonusSpend, paymentChannel, subscriptionId?}` | `Appointment` с `walkIn = true` и начисленным кешбэком |
-| `POST /v1/subscriptions/activate` | `{clientId, planId, requestId, paymentChannel}` | `Subscription`; продажа кассиром после оплаты на месте, повторный `requestId` не создаёт дубликат |
-| `POST /v1/receipts/{id}/decision` | `{approve}` | `{ok}` |
+| `POST /v1/client-passes/resolve` | `{code}` | `{users, bonusLots, subscriptions, appointments}` — клиент по личному QR, его бонусы и абонементы в сети; `410` — код устарел |
+| `POST /v1/walk-ins` | `{pass, serviceIds, bonusSpend, paymentChannel, subscriptionId?}` | `Appointment` с `walkIn = true` и начисленным кешбэком |
+| `GET /v1/clients/{id}` | — | то же по постоянному QR приложений 1.4; только при `LEGACY_CLIENT_QR=true`, иначе `410` |
+| `POST /v1/receipts/{id}/decision` | `{approve}` | `{ok}`; свой чек (тот же телефон) сотрудник не одобряет — `403` |
 
 - `paymentChannel` принимает значения `CASHIER`, `CASH`, `CASHIER_CARD`; для записи по абонементу канал не нужен.
 - `expectedQuote` — расчёт с экрана подтверждения: `{moneyPaid, bonusSpend, cashback, subscription, subscriptionId}`. Если на сервере сумма другая, ответ будет `409`.
 - Подтвердить можно запись на сегодня или на будущий день: клиент мог перепутать дату и приехать раньше. Визит проводится сейчас.
-- QR записи — `lanwash:booking:<id>`, личный QR клиента — `lanwash:client:<userId>`.
+- QR записи — `lanwash:booking:<id>`.
+- Личный QR клиента — `lanwash:pass:<userId>.<ГГГГММДД>.<подпись>`, меняется каждые сутки.
+- Постоянный QR `lanwash:client:<userId>` показывают приложения 1.4. Пока включён `LEGACY_CLIENT_QR`, кассир открывает его через `GET /v1/clients/{id}`, а визит проводит с `clientId` вместо `pass`.
 
 ## Мойка: владелец
 
@@ -111,12 +159,11 @@
 | `POST /v1/washes/{id}/services` | `{name, description, price, durationMinutes, extra}` | `Service` |
 | `PATCH /v1/services/{id}` | `{name, description, price, durationMinutes, extra, enabled}` | `{ok}` |
 | `PUT /v1/loyalty-rules` | `{cashbackPercent, maxSpendPercent, validityDays}` | `{ok}` |
-| `POST /v1/networks/activate` | `{name}` | `WashNetwork`; бесплатное подключение сети владельцем при двух и более опубликованных мойках |
 | `POST /v1/subscription-plans` | `{title, visits, price, validityDays, maxVisitTotal}` | `SubscriptionPlan` |
 | `PATCH /v1/subscription-plans/{id}` | `{title, visits, price, validityDays, maxVisitTotal, active}` | `SubscriptionPlan`; `active = false` снимает с продажи |
 | `POST /v1/washes/{id}/employees` | `{name, position, phone}` | `Employee` с `temporaryPassword` |
 | `POST /v1/employees/{id}/active` | `{active}` | `{ok}`; отключённый сотрудник сразу теряет сессии |
-| `GET /v1/operations.csv` | — | CSV в формате приложения, `;`, UTF-8 без BOM |
+| `GET /v1/operations.csv` | — | CSV в формате приложения, `;`, UTF-8 без BOM; все операции сети, отдаётся потоком |
 
 - **Абонемент сети:** название, число моек (1–100), цена (100–100 000 ₽), срок в днях (1–365) и потолок стоимости одной мойки (100–100 000 ₽). Абонемент покрывает одну основную услугу без дополнительных не дороже потолка. До 10 действующих абонементов на сеть. Купленный абонемент сохраняет условия, за которые заплатили.
 - **Совместимость с приложениями до 1.4.** Они присылают в `PUT /v1/loyalty-rules` поле `subscriptionPrice` — оно меняет цену первого действующего абонемента сети, 0 снимает его с продажи. В снимке `subscriptionPrice` в правилах — цена этого абонемента.
@@ -126,15 +173,24 @@
 
 | Метод | Тело | Ответ |
 | --- | --- | --- |
-| `POST /v1/wash-applications` | `{contactName, phone, washName, address, posts, services, logoMediaId?, coverMediaId?, photoMediaIds, description}` | `WashApplication` |
-| `GET /v1/wash-applications?ids=a,b` | — | `[WashApplication]` |
+| `POST /v1/wash-applications` | `{contactName, phone, washName, address, posts, services, logoMediaId?, coverMediaId?, photoMediaIds, description}` | `WashApplication` с `claimToken` |
+| `GET /v1/wash-applications?ids=a,b` | — | `[WashApplication]` без контактов и пароля; `credentialsReady = true` — пароль можно получить |
+| `POST /v1/wash-applications/{id}/credentials` | `{claimToken}` | `{phone, temporaryPassword}` один раз; повторно или после срока — `410` |
+| `POST /v1/wash-applications/{id}/temporary-password` | — | `{phone, temporaryPassword}`; только администратор, новый пароль взамен потерянного |
 | `PATCH /v1/wash-applications/{id}` | `{contactName, washName, address, posts, description}` | `{ok}`; администратор правит заявку до решения |
 | `POST /v1/wash-applications/{id}/decision` | `{approve, reason?, latitude?, longitude?}` | `{ok}`; только администратор |
 
 - Заявку можно подать без входа. Если её подаёт вошедший владелец, мойка добавится в его сеть.
 - По `id` заявки (их знает только устройство заявителя) отдаётся статус.
 - Анкету можно отправить и с сайта: браузер с origin из `CORS_ORIGINS` (по умолчанию lanwash.ru, www.lanwash.ru и GitHub Pages) может звать `/v1` без токена.
-- После одобрения нового владельца в заявке появляется `temporaryPassword`. Пароль хранится зашифрованным и стирается, когда владелец его сменит.
+
+**Временный пароль нового владельца** выдаётся один раз:
+1. Ответ на подачу заявки содержит `claimToken`. Он приходит только в этом ответе, сервер хранит лишь его хеш. Устройство хранит его вместе с `id` заявки.
+2. После одобрения `GET /v1/wash-applications?ids=` показывает `credentialsReady = true`.
+3. `POST /v1/wash-applications/{id}/credentials` с `claimToken` в теле возвращает телефон и пароль и сразу стирает пароль на сервере. Токен в URL не передаётся.
+4. Пароль ждёт получения 7 дней. Если срок прошёл, пароль уже получен на другом устройстве или заявка подана приложением до 1.5 (без `claimToken`), администратор выдаёт новый: `POST /v1/wash-applications/{id}/temporary-password`. Старые сессии владельца при этом закрываются.
+
+Владелец меняет временный пароль в профиле, как и раньше.
 
 ## Администратор
 
@@ -155,9 +211,31 @@
 Ответ: `{id, path: "media:<id>"}`. Полученный `id` передаётся в методы выше.
 
 - Без входа можно загружать только материалы заявки, а фото чека — только клиенту.
-- Неприкреплённые файлы удаляются через сутки.
+- Квоты: до 100 фото и 300 МБ в сутки и до 1 ГБ всего на пользователя; неприкреплённые анонимные загрузки — не больше 2 ГБ на весь сервис. Превышение — `429`.
+- Если на диске меньше 1 ГБ или 5 % свободного места, новые фото не принимаются (`507`), уже загруженные продолжают отдаваться.
+- Файлы старше суток, на которые не ссылается ни мойка, ни заявка, ни чек, удаляются: брошенные формы, заменённые логотипы и обложки. Используемые файлы не удаляются.
 - `GET /v1/media/{id}`: логотипы, обложки и фото заявок отдаются по ссылке. Фото чека видят клиент, сотрудники этой мойки и владелец.
 
 ## Оплата
 
-Онлайн-оплаты нет. Кассир подтверждает полученные на мойке деньги через `complete` или `walk-ins`. Абонемент продаёт кассир через `POST /v1/subscriptions/activate` после личного QR клиента. Подключение сети владельцем через `POST /v1/networks/activate` бесплатно.
+1. `POST /v1/payments` с телом:
+   - абонемент (клиент): `{kind: "subscription", planId}`; приложения до 1.4 присылают `ownerId` и покупают первый действующий абонемент сети;
+   - подключение сети (владелец): `{kind: "network", networkName}`.
+
+   Ответ: `{id, kind, status: "pending", amount, description, confirmationUrl, provider}`.
+2. Откройте `confirmationUrl` в Custom Tab:
+   - ЮKassa — её страница оплаты;
+   - тестовый шлюз — `/pay/test/{id}` с кнопками «Оплатить» и «Отказаться».
+3. После оплаты страница `/pay/return/{id}` предлагает вернуться в приложение по ссылке `ru.lanwash.app://payment/{id}` или `ru.lanwash.business://payment/{id}`.
+4. `GET /v1/payments/{id}` возвращает статус: `pending`, `succeeded` или `canceled`. При `succeeded` в `resultId` будет id абонемента или сети; после этого обновите снимок.
+
+Сервер узнаёт результат оплаты тремя путями:
+- вебхук ЮKassa `POST /v1/payments/yookassa/webhook`;
+- запрос статуса из приложения;
+- фоновая проверка свежих платежей раз в 30 секунд.
+
+Абонемент выдаётся ровно один раз, в одной транзакции со сменой статуса, и на тех условиях, которые действовали при создании платежа: если владелец изменил абонемент во время оплаты, клиент получает то, за что заплатил.
+
+- Оплата засчитывается, только если у провайдера совпадают сумма, валюта (RUB) и номер платежа в `metadata`; иначе платёж остаётся `pending`, а сервер пишет ошибку в журнал.
+- Повторный `POST /v1/payments` за подключение сети, пока предыдущая оплата не завершена, возвращает тот же платёж: дважды заплатить нельзя.
+- Тестовая страница `/pay/test/{id}` работает только с платежами тестового шлюза. Брошенные тестовые оплаты закрываются через 2 часа.

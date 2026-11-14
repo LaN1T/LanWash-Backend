@@ -1,0 +1,31 @@
+# Внешний Caddy на сервере (/opt/lanwash-caddy-test/Caddyfile, контейнер lanwash-caddy, сеть host):
+# принимает HTTPS на 443 и передаёт запросы nginx на 127.0.0.1:8081 (конфиги nginx — deploy/nginx).
+{
+    auto_https disable_redirects
+    servers {
+        protocols h1 h2
+    }
+}
+
+lanwash.ru:443 {
+    reverse_proxy https://127.0.0.1:8081 {
+        header_up Host {host}
+        transport http {
+            tls_insecure_skip_verify
+        }
+    }
+}
+
+# Без этого блока www.lanwash.ru отдавал пустую страницу.
+www.lanwash.ru:443 {
+    redir https://lanwash.ru{uri} permanent
+}
+
+app.lanwash.ru:443 {
+    reverse_proxy https://127.0.0.1:8081 {
+        header_up Host {host}
+        transport http {
+            tls_insecure_skip_verify
+        }
+    }
+}

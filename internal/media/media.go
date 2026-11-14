@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"syscall"
+	"time"
 )
 
 const MaxSize = 10 << 20
@@ -77,6 +79,44 @@ func (s *Store) Open(id string) (*os.File, error) {
 		return nil, err
 	}
 	return os.Open(p)
+}
+
+// Free — свободное место на диске с фото: байты и доля от размера раздела.
+func (s *Store) Free() (bytes uint64, share float64, err error) {
+	if err := os.MkdirAll(s.Dir, 0o750); err != nil {
+		return 0, 0, err
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(s.Dir, &st); err != nil {
+		return 0, 0, err
+	}
+	free := st.Bavail * uint64(st.Bsize)
+	total := st.Blocks * uint64(st.Bsize)
+	if total == 0 {
+		return free, 0, nil
+	}
+	return free, float64(free) / float64(total), nil
+}
+
+// Files — id сохранённых файлов старше before (для поиска файлов без записи в базе).
+func (s *Store) Files(before time.Time) ([]string, error) {
+	entries, err := os.ReadDir(s.Dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var ids []string
+	for _, e := range entries {
+		if !idPattern.MatchString(e.Name()) {
+			continue
+		}
+		if info, err := e.Info(); err == nil && info.ModTime().Before(before) {
+			ids = append(ids, e.Name())
+		}
+	}
+	return ids, nil
 }
 
 func (s *Store) Delete(id string) {

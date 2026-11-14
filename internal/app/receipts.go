@@ -10,6 +10,12 @@ import (
 	"github.com/mixelka75/lanwash-backend/internal/domain"
 )
 
+// Пределы заявок по чекам: поток ожидающих чеков раздувал бы снимок кассиров мойки.
+const (
+	maxPendingReceipts = 3
+	maxReceiptsPerDay  = 10
+)
+
 func (s *Service) SubmitReceipt(ctx context.Context, a *Actor, washID string, amount int, photoMediaID *string) (domain.ReceiptClaim, error) {
 	if err := requireRole(a, domain.RoleClient); err != nil {
 		return domain.ReceiptClaim{}, err
@@ -22,6 +28,21 @@ func (s *Service) SubmitReceipt(ctx context.Context, a *Actor, washID string, am
 		}
 		if !wash.Published || amount < 1 || amount > 100_000 {
 			return domain.Invalid("Выберите мойку и укажите сумму до 100 000 ₽")
+		}
+		if err := db.Lock(ctx, tx, userKey(a.User.ID)); err != nil {
+			return err
+		}
+		var pendingHere, today int
+		if err := tx.QueryRow(ctx, `select count(*) filter (where wash_id = $2 and approved is null)::int,
+			count(*) filter (where created_at >= $3)::int from receipt_claims where user_id = $1`,
+			a.User.ID, washID, now-domain.DayMillis).Scan(&pendingHere, &today); err != nil {
+			return err
+		}
+		if pendingHere >= maxPendingReceipts {
+			return domain.Invalid("Чеки этой мойки уже ждут проверки. Дождитесь решения кассира")
+		}
+		if today >= maxReceiptsPerDay {
+			return domain.Invalid("За сутки отправлено слишком много чеков. Попробуйте завтра")
 		}
 		if photoMediaID != nil {
 			if err := attachMedia(ctx, tx, a, *photoMediaID, "receipt"); err != nil {
@@ -48,6 +69,16 @@ func (s *Service) DecideReceipt(ctx context.Context, a *Actor, id string, approv
 		}
 		if err := requireCashier(ctx, tx, a, claim.WashID); err != nil {
 			return err
+		}
+		// Сотрудник не начисляет бонусы самому себе: свой чек (тот же телефон) проверяет другой сотрудник мойки.
+		if approve && a.User.Role == domain.RoleEmployee {
+			var own bool
+			if err := tx.QueryRow(ctx, `select phone = $2 from users where id = $1`, claim.UserID, a.User.Phone).Scan(&own); err != nil {
+				return err
+			}
+			if own {
+				return domain.Forbidden("Свой чек одобрить нельзя: его проверит другой сотрудник")
+			}
 		}
 		wash, err := getWash(ctx, tx, claim.WashID)
 		if err != nil {

@@ -5,6 +5,8 @@ package app
 import (
 	"context"
 	"log/slog"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,6 +16,7 @@ import (
 	"github.com/mixelka75/lanwash-backend/internal/db"
 	"github.com/mixelka75/lanwash-backend/internal/domain"
 	"github.com/mixelka75/lanwash-backend/internal/media"
+	"github.com/mixelka75/lanwash-backend/internal/payments"
 )
 
 type App string
@@ -41,39 +44,65 @@ type Actor struct {
 	User        domain.User
 	App         App
 	SessionHash []byte
+	// ViaCookie — сессия пришла из cookie веб-приложения: изменяющие запросы требуют X-CSRF-Token.
+	ViaCookie bool
 }
 
+// MaxSessionAge — предел жизни сессии с момента входа, даже если ей постоянно пользуются (скользящий срок — SessionTTL).
+const MaxSessionAge = 365 * 24 * time.Hour
+
 type Config struct {
-	SessionTTL time.Duration
+	PublicURL     string // https://api.example.ru — для ссылок на оплату и возврат
+	SessionTTL    time.Duration
+	PaymentWindow time.Duration // сколько ждать оплату, прежде чем перестать опрашивать провайдера
+	// LegacyClientQR — принимать постоянный QR lanwash:client:<id> из приложений 1.4 (GET /v1/clients/{id}, визит по clientId).
+	// Выключить, когда клиенты и кассиры обновятся на версию с суточным QR.
+	LegacyClientQR bool
 }
 
 type Service struct {
-	pool  *pgxpool.Pool
-	box   *auth.Box
-	media *media.Store
-	cfg   Config
-	log   *slog.Logger
+	pool     *pgxpool.Pool
+	box      *auth.Box
+	media    *media.Store
+	provider payments.Provider
+	cfg      Config
+	log      *slog.Logger
 	// Now — текущее время в миллисекундах; подменяется в тестах.
 	Now func() int64
+	// lastSweep — когда последний раз искали файлы без записи в базе (раз в сутки).
+	lastSweep atomic.Int64
+	// lastMaintain — время последнего успешного обслуживания (для метрик и проверки, что тикер жив).
+	lastMaintain atomic.Int64
 }
 
-func New(pool *pgxpool.Pool, box *auth.Box, store *media.Store, cfg Config, log *slog.Logger) *Service {
+func New(pool *pgxpool.Pool, box *auth.Box, store *media.Store, provider payments.Provider, cfg Config, log *slog.Logger) *Service {
 	if cfg.SessionTTL == 0 {
 		cfg.SessionTTL = 90 * 24 * time.Hour
 	}
-	return &Service{pool: pool, box: box, media: store, cfg: cfg, log: log,
+	if cfg.PaymentWindow == 0 {
+		cfg.PaymentWindow = 2 * time.Hour
+	}
+	return &Service{pool: pool, box: box, media: store, provider: provider, cfg: cfg, log: log,
 		Now: func() int64 { return time.Now().UnixMilli() }}
 }
 
-// write выполняет мутацию в транзакции после обслуживания данных (как SnapshotMaintenance.refresh перед транзакцией в Kotlin).
+func (s *Service) Provider() payments.Provider { return s.provider }
+
+// CSRFToken — токен для cookie-сессии; привязан к сессии и не хранится.
+func (s *Service) CSRFToken(sessionHash []byte) string { return s.box.CSRFToken(sessionHash) }
+
+func (s *Service) CheckCSRF(a *Actor, token string) bool {
+	return s.box.CheckCSRF(a.SessionHash, token)
+}
+
+// SecureCookies — cookie с флагом Secure, если сервер работает по HTTPS.
+func (s *Service) SecureCookies() bool { return strings.HasPrefix(s.cfg.PublicURL, "https://") }
+
+// write выполняет мутацию в одной транзакции. Полное обслуживание данных делает тикер раз в 30 секунд;
+// мутации, которым важны сгоревшие бонусы и неявки, обслуживают только свои данные (expireLots, cancelStale).
 func (s *Service) write(ctx context.Context, fn func(tx pgx.Tx, now int64) error) error {
 	now := s.Now()
-	return db.Tx(ctx, s.pool, func(tx pgx.Tx) error {
-		if err := maintain(ctx, tx, now); err != nil {
-			return err
-		}
-		return fn(tx, now)
-	})
+	return db.Tx(ctx, s.pool, func(tx pgx.Tx) error { return fn(tx, now) })
 }
 
 // Колонки для сканирования в доменные структуры.
@@ -107,7 +136,8 @@ const (
 		case when logo_media is null then null else 'media:' || logo_media end as logo_path,
 		array(select 'media:' || p from unnest(photo_media) p) as photo_paths,
 		status, rejection_reason, created_at, latitude, longitude, wash_id, existing_owner_id, temporary_password,
-		description, case when cover_media is null then null else 'media:' || cover_media end as cover_path`
+		description, case when cover_media is null then null else 'media:' || cover_media end as cover_path,
+		credentials_expires_at, claim_hash is not null as has_claim`
 	complaintCols = `id, wash_id, title, description, created_at, resolved`
 )
 
@@ -190,27 +220,45 @@ func ownerKey(ownerID string) string { return "owner:" + ownerID }
 func userKey(userID string) string   { return "user:" + userID }
 func phoneKey(phone string) string   { return "phone:" + phone }
 
-// maintain — порт SnapshotMaintenance.refresh: сгорание бонусов, отмена неявок и записей прошедших дней.
-func maintain(ctx context.Context, q db.Q, now int64) error {
-	if _, err := q.Exec(ctx, `
+// expireLots сжигает бонусы с истёкшим сроком. Пустые userID/ownerID — по всему сервису (тикер),
+// иначе только счёт клиента в сети — перед расчётом баланса в мутации.
+func expireLots(ctx context.Context, q db.Q, now int64, userID, ownerID string) error {
+	_, err := q.Exec(ctx, `
 		with old as (
-			select id, remaining from bonus_lots where remaining > 0 and expires_at <= $1 for update
+			select id, remaining from bonus_lots where remaining > 0 and expires_at <= $1
+				and ($2 = '' or user_id = $2) and ($3 = '' or owner_id = $3) for update
 		), upd as (
 			update bonus_lots b set remaining = 0 from old where b.id = old.id
 			returning b.id, b.user_id, b.owner_id, old.remaining
 		)
 		insert into wallet_operations (id, user_id, owner_id, type, amount, created_at, description, source_id, payment_channel)
 		select 'expire:' || id, user_id, owner_id, 'EXPIRED', remaining, $1, 'Истёк срок действия бонусов', id, 'SYSTEM' from upd
-		on conflict (id) do nothing`, now); err != nil {
+		on conflict (id) do nothing`, now, userID, ownerID)
+	return err
+}
+
+// cancelStale отменяет ожидающие записи прошедших дней (EXPIRED) и неявки — без заезда в бокс через 20 минут после начала (NO_SHOW).
+// Резерв бонусов и абонемента освобождается вместе с записью. Пустые userID/washID — по всему сервису.
+func cancelStale(ctx context.Context, q db.Q, now int64, userID, washID string) error {
+	_, err := q.Exec(ctx, `update appointments set status = 'CANCELLED',
+			cancel_reason = case when start_at < $1 then 'EXPIRED' else 'NO_SHOW' end
+		where status = 'EXPECTED' and (start_at < $1 or arrived_at is null and start_at < $2)
+			and ($3 = '' or user_id = $3) and ($4 = '' or wash_id = $4)`,
+		domain.StartOfDay(now), now-int64(domain.NoShowMinutes)*60_000, userID, washID)
+	return err
+}
+
+// maintain — порт SnapshotMaintenance.refresh для тикера: сгорание бонусов, неявки и записи прошедших дней по всему сервису,
+// а также невыданные временные пароли с истёкшим сроком.
+func maintain(ctx context.Context, q db.Q, now int64) error {
+	if err := expireLots(ctx, q, now, "", ""); err != nil {
 		return err
 	}
-	if _, err := q.Exec(ctx, `update appointments set status = 'CANCELLED', cancel_reason = 'EXPIRED'
-		where status = 'EXPECTED' and start_at < $1`, domain.StartOfDay(now)); err != nil {
+	if err := cancelStale(ctx, q, now, "", ""); err != nil {
 		return err
 	}
-	// Неявка: через 20 минут после начала клиент так и не заехал в бокс. Резерв бонусов и абонемента освобождается вместе с записью.
-	_, err := q.Exec(ctx, `update appointments set status = 'CANCELLED', cancel_reason = 'NO_SHOW'
-		where status = 'EXPECTED' and arrived_at is null and start_at + $2 < $1`, now, int64(domain.NoShowMinutes)*60_000)
+	_, err := q.Exec(ctx, `update wash_applications set temporary_password = ''
+		where temporary_password <> '' and credentials_expires_at <= $1`, now)
 	return err
 }
 
@@ -220,11 +268,36 @@ func (s *Service) Maintain(ctx context.Context) error {
 	if err := db.Tx(ctx, s.pool, func(tx pgx.Tx) error { return maintain(ctx, tx, now) }); err != nil {
 		return err
 	}
-	if _, err := s.pool.Exec(ctx, `delete from sessions where expires_at <= $1`, now); err != nil {
+	if _, err := s.pool.Exec(ctx, `delete from sessions where expires_at <= $1 or created_at <= $2`, now, now-MaxSessionAge.Milliseconds()); err != nil {
 		return err
 	}
 	s.cleanupMedia(ctx, now)
+	if last := s.lastSweep.Load(); now-last >= domain.DayMillis {
+		s.lastSweep.Store(now)
+		s.sweepMediaFiles(ctx, now)
+	}
+	s.pollPendingPayments(ctx, now)
+	s.lastMaintain.Store(now)
 	return nil
 }
 
 func strPtr(s string) *string { return &s }
+
+// Health — база отвечает за 2 секунды.
+func (s *Service) Health(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return s.pool.Ping(ctx)
+}
+
+// Stats — значения для /metrics: пул базы, место на диске с фото, время последнего успешного обслуживания.
+func (s *Service) Stats() map[string]float64 {
+	st := s.pool.Stat()
+	free, share, _ := s.media.Free()
+	return map[string]float64{
+		"db_conns_total": float64(st.TotalConns()), "db_conns_acquired": float64(st.AcquiredConns()),
+		"db_conns_max": float64(st.MaxConns()), "db_acquire_wait_total": float64(st.EmptyAcquireCount()),
+		"media_free_bytes": float64(free), "media_free_share": share,
+		"maintenance_last_success_seconds": float64(s.lastMaintain.Load()) / 1000,
+	}
+}

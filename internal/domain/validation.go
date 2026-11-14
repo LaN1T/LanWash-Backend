@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-// Порт ru.lanwash.demo.domain.Validation.kt. Сообщения об ошибках — в местах вызова, как в Kotlin.
+// Порт ru.lanwash.domain.Validation.kt. Сообщения об ошибках — в местах вызова, как в Kotlin.
 
 func NormalizePhone(input string) string {
 	var b strings.Builder

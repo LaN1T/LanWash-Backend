@@ -1,4 +1,4 @@
-// Package domain повторяет модели и правила Android-приложения (ru.lanwash.demo.domain).
+// Package domain повторяет модели и правила Android-приложения (ru.lanwash.domain).
 // JSON-имена полей совпадают с Kotlin-моделями, поэтому снимок данных декодируется в них без адаптеров.
 package domain
 
@@ -246,26 +246,37 @@ type WashApplicationService struct {
 }
 
 type WashApplication struct {
-	ID                string                   `json:"id" db:"id"`
-	ContactName       string                   `json:"contactName" db:"contact_name"`
-	Phone             string                   `json:"phone" db:"phone"`
-	WashName          string                   `json:"washName" db:"wash_name"`
-	Address           string                   `json:"address" db:"address"`
-	Posts             int                      `json:"posts" db:"posts"`
-	Services          []WashApplicationService `json:"services" db:"services"`
-	LogoPath          *string                  `json:"logoPath" db:"logo_path"`
-	PhotoPaths        []string                 `json:"photoPaths" db:"photo_paths"`
-	Status            ApplicationStatus        `json:"status" db:"status"`
-	RejectionReason   string                   `json:"rejectionReason" db:"rejection_reason"`
-	CreatedAt         int64                    `json:"createdAt" db:"created_at"`
-	Latitude          *float64                 `json:"latitude" db:"latitude"`
-	Longitude         *float64                 `json:"longitude" db:"longitude"`
-	WashID            *string                  `json:"washId" db:"wash_id"`
-	ExistingOwnerID   *string                  `json:"existingOwnerId" db:"existing_owner_id"`
-	TemporaryPassword string                   `json:"temporaryPassword" db:"temporary_password"`
-	Description       string                   `json:"description" db:"description"`
-	CoverPath         *string                  `json:"coverPath" db:"cover_path"`
+	ID              string                   `json:"id" db:"id"`
+	ContactName     string                   `json:"contactName" db:"contact_name"`
+	Phone           string                   `json:"phone" db:"phone"`
+	WashName        string                   `json:"washName" db:"wash_name"`
+	Address         string                   `json:"address" db:"address"`
+	Posts           int                      `json:"posts" db:"posts"`
+	Services        []WashApplicationService `json:"services" db:"services"`
+	LogoPath        *string                  `json:"logoPath" db:"logo_path"`
+	PhotoPaths      []string                 `json:"photoPaths" db:"photo_paths"`
+	Status          ApplicationStatus        `json:"status" db:"status"`
+	RejectionReason string                   `json:"rejectionReason" db:"rejection_reason"`
+	CreatedAt       int64                    `json:"createdAt" db:"created_at"`
+	Latitude        *float64                 `json:"latitude" db:"latitude"`
+	Longitude       *float64                 `json:"longitude" db:"longitude"`
+	WashID          *string                  `json:"washId" db:"wash_id"`
+	ExistingOwnerID *string                  `json:"existingOwnerId" db:"existing_owner_id"`
+	// TemporaryPassword больше не отдаётся ни в снимке, ни по ids: его выдаёт один раз ClaimCredentials.
+	TemporaryPassword string  `json:"temporaryPassword" db:"temporary_password"`
+	Description       string  `json:"description" db:"description"`
+	CoverPath         *string `json:"coverPath" db:"cover_path"`
+	// CredentialsReady — заявка одобрена для нового владельца, пароль ещё не выдан и не истёк.
+	CredentialsReady bool `json:"credentialsReady" db:"-"`
+	// Служебные поля для CredentialsReady, наружу не уходят.
+	CredentialsExpiresAt *int64 `json:"-" db:"credentials_expires_at"`
+	HasClaim             bool   `json:"-" db:"has_claim"`
+	// ClaimToken приходит только в ответе на подачу заявки: по нему заявитель один раз получает пароль.
+	ClaimToken string `json:"claimToken,omitempty" db:"-"`
 }
+
+// CredentialsTTL — сколько живёт невыданный временный пароль владельца после одобрения заявки.
+const CredentialsTTL = 7 * DayMillis
 
 type Complaint struct {
 	ID          string `json:"id" db:"id"`
@@ -374,3 +385,6 @@ type Snapshot struct {
 	Plans            []SubscriptionPlan `json:"subscriptionPlans"`
 	CurrentUserID    *string            `json:"currentUserId"`
 }
+
+// NetworkPrice — стоимость подключения сети: 1999 ₽ + 999 ₽ за каждую мойку сверх первой.
+func NetworkPrice(washCount int) int { return 1999 + 999*(washCount-1) }

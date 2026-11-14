@@ -1,5 +1,12 @@
 # Боевой стек: API + PostgreSQL. Caddy с автоматическим HTTPS включается профилем caddy,
 # если на сервере нет своего nginx: docker compose --profile caddy up -d
+# Лимиты рассчитаны на сервер с 1 ГБ памяти, где рядом работают nginx и статика сайтов.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   postgres:
     image: postgres:17-alpine
@@ -15,6 +22,10 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+    mem_limit: 512m
+    shm_size: 128m
+    pids_limit: 200
+    logging: *logging
 
   api:
     image: lanwash-backend:current
@@ -25,13 +36,27 @@ services:
       DATABASE_URL: postgres://lanwash:${POSTGRES_PASSWORD}@postgres:5432/lanwash?sslmode=disable
       MEDIA_DIR: /data/media
       TRUST_PROXY: "true"
+      METRICS_ADDR: ":9090"
+      # Сборщик мусора Go начинает работать чаще, не дожидаясь лимита контейнера (256 МБ).
+      GOMEMLIMIT: "200MiB"
     volumes:
       - media:/data/media
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"
+      # /metrics — только с самого сервера (Prometheus или curl), наружу не публикуется.
+      - "127.0.0.1:${METRICS_PORT:-9090}:9090"
     depends_on:
       postgres:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/api", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    mem_limit: 256m
+    pids_limit: 200
+    logging: *logging
 
   caddy:
     image: caddy:2-alpine

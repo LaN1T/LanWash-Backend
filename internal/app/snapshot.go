@@ -48,8 +48,17 @@ func load[T any](ctx context.Context, q db.Q, dst *[]T, query string, args ...an
 	return nil
 }
 
+// История в снимке ограничена: ожидающие записи — все, остальное — за год и не больше лимита строк.
+// Более старое отдают /v1/history/... постранично.
+const (
+	historyWindow      = 365 * domain.DayMillis
+	clientHistoryLimit = 1000
+	ownerHistoryLimit  = 5000
+)
+
 func (s *Service) clientSnapshot(ctx context.Context, a *Actor, snap *domain.Snapshot, now int64) error {
 	uid := a.User.ID
+	since := now - historyWindow
 	steps := []func() error{
 		func() error {
 			return load(ctx, s.pool, &snap.Washes, `select `+washCols+` from washes w where w.published order by w.created_at`)
@@ -74,7 +83,7 @@ func (s *Service) clientSnapshot(ctx context.Context, a *Actor, snap *domain.Sna
 		},
 		func() error {
 			if err := load(ctx, s.pool, &snap.Appointments, `select `+appointmentCols+` from appointments a where a.user_id = $1
-				order by a.start_at desc`, uid); err != nil {
+				and (a.status = 'EXPECTED' or a.start_at >= $2) order by a.start_at desc limit $3`, uid, since, clientHistoryLimit); err != nil {
 				return err
 			}
 			// Занятость постов чужими записями — без данных о клиентах, чтобы слоты считались на телефоне.
@@ -92,19 +101,21 @@ func (s *Service) clientSnapshot(ctx context.Context, a *Actor, snap *domain.Sna
 			return nil
 		},
 		func() error {
-			return load(ctx, s.pool, &snap.BonusLots, `select `+lotCols+` from bonus_lots where user_id = $1`, uid)
+			// Израсходованные и давно сгоревшие партии бонусов на баланс не влияют.
+			return load(ctx, s.pool, &snap.BonusLots, `select `+lotCols+` from bonus_lots where user_id = $1
+				and (remaining > 0 or expires_at >= $2)`, uid, since)
 		},
 		func() error {
 			return load(ctx, s.pool, &snap.Operations, `select `+operationCols+` from wallet_operations where user_id = $1
-				order by created_at desc`, uid)
+				and created_at >= $2 order by created_at desc limit $3`, uid, since, clientHistoryLimit)
 		},
 		func() error {
 			return load(ctx, s.pool, &snap.ReceiptClaims, `select `+receiptCols+` from receipt_claims where user_id = $1
-				order by created_at desc`, uid)
+				and (approved is null or created_at >= $2) order by created_at desc limit $3`, uid, since, clientHistoryLimit)
 		},
 		func() error {
 			return load(ctx, s.pool, &snap.Subscriptions, `select `+subscriptionCols+` from subscriptions where user_id = $1
-				order by created_at desc`, uid)
+				and expires_at >= $2 order by created_at desc`, uid, since)
 		},
 	}
 	for _, step := range steps {
@@ -228,6 +239,7 @@ func (s *Service) employeeSnapshot(ctx context.Context, a *Actor, snap *domain.S
 
 func (s *Service) ownerSnapshot(ctx context.Context, a *Actor, snap *domain.Snapshot) error {
 	ownerID := a.User.Owner()
+	since := s.Now() - historyWindow
 	steps := []func() error{
 		func() error {
 			return load(ctx, s.pool, &snap.Washes, `select `+washCols+` from washes w where w.owner_id = $1 order by w.created_at`, ownerID)
@@ -238,14 +250,16 @@ func (s *Service) ownerSnapshot(ctx context.Context, a *Actor, snap *domain.Snap
 		},
 		func() error {
 			return load(ctx, s.pool, &snap.Appointments, `select `+appointmentCols+` from appointments a
-				where a.wash_id in (select id from washes where owner_id = $1) order by a.start_at desc`, ownerID)
+				where a.wash_id in (select id from washes where owner_id = $1) and (a.status = 'EXPECTED' or a.start_at >= $2)
+				order by a.start_at desc limit $3`, ownerID, since, ownerHistoryLimit)
 		},
 		func() error {
-			return load(ctx, s.pool, &snap.BonusLots, `select `+lotCols+` from bonus_lots where owner_id = $1`, ownerID)
+			return load(ctx, s.pool, &snap.BonusLots, `select `+lotCols+` from bonus_lots where owner_id = $1
+				and (remaining > 0 or expires_at >= $2)`, ownerID, since)
 		},
 		func() error {
 			return load(ctx, s.pool, &snap.Operations, `select `+operationCols+` from wallet_operations where owner_id = $1
-				order by created_at desc`, ownerID)
+				and created_at >= $2 order by created_at desc limit $3`, ownerID, since, ownerHistoryLimit)
 		},
 		func() error {
 			return load(ctx, s.pool, &snap.Rules, `select `+rulesCols+` from loyalty_rules where owner_id = $1`, ownerID)
@@ -265,33 +279,22 @@ func (s *Service) ownerSnapshot(ctx context.Context, a *Actor, snap *domain.Snap
 		},
 		func() error {
 			return load(ctx, s.pool, &snap.ReceiptClaims, `select `+receiptCols+` from receipt_claims
-				where wash_id in (select id from washes where owner_id = $1) order by created_at desc`, ownerID)
+				where wash_id in (select id from washes where owner_id = $1) and (approved is null or created_at >= $2)
+				order by created_at desc limit $3`, ownerID, since, ownerHistoryLimit)
 		},
 		func() error {
 			return load(ctx, s.pool, &snap.Networks, `select `+networkCols+` from networks where owner_id = $1`, ownerID)
 		},
 		func() error {
-			return load(ctx, s.pool, &snap.Subscriptions, `select `+subscriptionCols+` from subscriptions where owner_id = $1`, ownerID)
+			return load(ctx, s.pool, &snap.Subscriptions, `select `+subscriptionCols+` from subscriptions where owner_id = $1
+				and expires_at >= $2`, ownerID, since)
 		},
 		func() error {
 			if err := load(ctx, s.pool, &snap.WashApplications, `select `+applicationCols+` from wash_applications
 				where existing_owner_id = $1 order by created_at desc`, ownerID); err != nil {
 				return err
 			}
-			snap.WashApplications = s.openApplications(snap.WashApplications)
-			return nil
-		},
-		func() error {
-			// Клиенты сети и сотрудники — для имён в истории операций.
-			var users []domain.User
-			if err := load(ctx, s.pool, &users, `select `+userCols+` from users where id <> $2 and (id in (
-					select user_id from appointments where wash_id in (select id from washes where owner_id = $1)
-					union select user_id from wallet_operations where owner_id = $1
-					union select user_id from receipt_claims where wash_id in (select id from washes where owner_id = $1)
-					union select id from employees where owner_id = $1))`, ownerID, a.User.ID); err != nil {
-				return err
-			}
-			snap.Users = append(snap.Users, users...)
+			snap.WashApplications = publicApplications(snap.WashApplications, s.Now())
 			return nil
 		},
 	}
@@ -300,6 +303,30 @@ func (s *Service) ownerSnapshot(ctx context.Context, a *Actor, snap *domain.Snap
 			return err
 		}
 	}
+	// Клиенты и сотрудники — для имён в истории: только те, кто есть в загруженной (ограниченной) истории.
+	ids := map[string]bool{}
+	for _, x := range snap.Appointments {
+		ids[x.UserID] = true
+	}
+	for _, x := range snap.Operations {
+		ids[x.UserID] = true
+	}
+	for _, x := range snap.ReceiptClaims {
+		ids[x.UserID] = true
+	}
+	for _, x := range snap.Employees {
+		ids[x.ID] = true
+	}
+	delete(ids, a.User.ID)
+	list := make([]string, 0, len(ids))
+	for id := range ids {
+		list = append(list, id)
+	}
+	var users []domain.User
+	if err := load(ctx, s.pool, &users, `select `+userCols+` from users where id = any($1)`, list); err != nil {
+		return err
+	}
+	snap.Users = append(snap.Users, users...)
 	if len(snap.Rules) == 0 {
 		snap.Rules = []domain.LoyaltyRules{domain.DefaultRules(ownerID)}
 	}
@@ -312,14 +339,16 @@ func (s *Service) adminSnapshot(ctx context.Context, snap *domain.Snapshot, now 
 			return load(ctx, s.pool, &snap.Washes, `select `+washCols+` from washes w order by w.created_at`)
 		},
 		func() error {
-			if err := load(ctx, s.pool, &snap.WashApplications, `select `+applicationCols+` from wash_applications order by created_at desc`); err != nil {
+			if err := load(ctx, s.pool, &snap.WashApplications, `select `+applicationCols+` from wash_applications
+				where status = 'PENDING' or created_at >= $1 order by created_at desc limit $2`, now-historyWindow, ownerHistoryLimit); err != nil {
 				return err
 			}
-			snap.WashApplications = s.openApplications(snap.WashApplications)
+			snap.WashApplications = publicApplications(snap.WashApplications, s.Now())
 			return nil
 		},
 		func() error {
-			return load(ctx, s.pool, &snap.Complaints, `select `+complaintCols+` from complaints order by created_at desc`)
+			return load(ctx, s.pool, &snap.Complaints, `select `+complaintCols+` from complaints
+				where not resolved or created_at >= $1 order by created_at desc limit $2`, now-historyWindow, ownerHistoryLimit)
 		},
 		func() error {
 			// Для счётчика предстоящих записей перед скрытием мойки достаточно обезличенных записей.

@@ -1,10 +1,12 @@
 package app
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"strings"
 	"time"
@@ -482,26 +484,29 @@ func (s *Service) SubmitReview(ctx context.Context, a *Actor, washID string, rat
 }
 
 // ExportOperationsCSV — тот же формат, что и в Android-приложении (exportOperationsCsv).
-func (s *Service) ExportOperationsCSV(ctx context.Context, a *Actor) (string, error) {
+// Формат тот же, что exportOperationsCSV в Android. Строки пишутся в out по мере чтения из базы: вся история сети в память не грузится.
+// begin вызывается перед первой записью — после проверки прав, чтобы ошибка ещё могла уйти обычным JSON-ответом.
+func (s *Service) ExportOperationsCSV(ctx context.Context, a *Actor, out io.Writer, begin func()) error {
 	if err := requireRole(a, domain.RoleOwner); err != nil {
-		return "", err
+		return err
 	}
 	rows, err := s.pool.Query(ctx, `select o.id, o.created_at, o.type, o.amount, coalesce(u.name, ''), coalesce(w.name, ''),
 		o.description, coalesce(o.actor_user_id, ''), o.payment_channel
 		from wallet_operations o left join users u on u.id = o.user_id left join washes w on w.id = o.wash_id
 		where o.owner_id = $1 order by o.created_at desc, o.id`, a.User.Owner())
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer rows.Close()
-	var b strings.Builder
+	begin()
+	b := bufio.NewWriterSize(out, 32<<10)
 	b.WriteString("id;дата;тип;сумма_руб;клиент;мойка;описание;исполнитель_id;канал\n")
 	for rows.Next() {
 		var id, typ, customer, wash, description, actor, channel string
 		var createdAt int64
 		var amount int
 		if err := rows.Scan(&id, &createdAt, &typ, &amount, &customer, &wash, &description, &actor, &channel); err != nil {
-			return "", err
+			return err
 		}
 		fields := []string{id, time.UnixMilli(createdAt).UTC().Format("2006-01-02T15:04:05.000Z"), domain.OperationType(typ).Title(),
 			fmt.Sprint(amount), customer, wash, description, actor, channel}
@@ -511,9 +516,14 @@ func (s *Service) ExportOperationsCSV(ctx context.Context, a *Actor) (string, er
 			}
 			b.WriteString(csvCell(f))
 		}
-		b.WriteByte('\n')
+		if err := b.WriteByte('\n'); err != nil {
+			return err
+		}
 	}
-	return b.String(), rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return b.Flush()
 }
 
 // csvCell экранирует ячейку и защищает от формул в Excel (как csv() в Kotlin).

@@ -21,6 +21,8 @@ type LoginResult struct {
 	User  *domain.User `json:"user,omitempty"`
 	// Accounts — несколько аккаунтов с этим телефоном и паролем: приложение просит выбрать один и повторяет вход с userId.
 	Accounts []domain.User `json:"accounts,omitempty"`
+	// CSRFToken — только для веб-входа с cookie-сессией (тогда Token в ответе нет).
+	CSRFToken string `json:"csrfToken,omitempty"`
 }
 
 func validName(name string) error {
@@ -84,12 +86,21 @@ func (s *Service) Login(ctx context.Context, app App, phone, password, userID st
 		return LoginResult{}, err
 	}
 	if len(rows) == 0 {
-		auth.BurnPasswordCheck(password)
+		if err := auth.BurnPasswordCheck(password); err != nil {
+			return LoginResult{}, err
+		}
 		return LoginResult{}, domain.ErrBadCredential
 	}
 	var matches []domain.User
 	for _, row := range rows {
-		if (userID == "" || row.ID == userID) && auth.CheckPassword(password, row.PasswordHash) {
+		if userID != "" && row.ID != userID {
+			continue
+		}
+		ok, err := auth.CheckPassword(password, row.PasswordHash)
+		if err != nil {
+			return LoginResult{}, err
+		}
+		if ok {
 			matches = append(matches, row.User)
 		}
 	}
@@ -164,7 +175,8 @@ func (s *Service) Authenticate(ctx context.Context, token string) (*Actor, error
 	var app string
 	var lastUsed int64
 	row, err := db.One[userRow](ctx, s.pool, `select u.`+userCols+`, '' as password_hash from users u where u.id = (
-		select user_id from sessions where token_hash = $1 and expires_at > $2)`, hash, now)
+		select user_id from sessions where token_hash = $1 and expires_at > $2 and created_at > $3)`,
+		hash, now, now-MaxSessionAge.Milliseconds())
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +243,11 @@ func (s *Service) ChangePassword(ctx context.Context, a *Actor, current, next st
 	if err := s.pool.QueryRow(ctx, `select password_hash from users where id = $1`, a.User.ID).Scan(&hash); err != nil {
 		return err
 	}
-	if !auth.CheckPassword(current, hash) {
+	ok, err := auth.CheckPassword(current, hash)
+	if err != nil {
+		return err
+	}
+	if !ok {
 		return domain.Invalid("Текущий пароль неверен")
 	}
 	if !domain.IsValidPassword(next) {
@@ -242,7 +258,7 @@ func (s *Service) ChangePassword(ctx context.Context, a *Actor, current, next st
 		return err
 	}
 	return db.Tx(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `update users set password_hash = $2 where id = $1`, a.User.ID, newHash); err != nil {
+		if _, err := tx.Exec(ctx, `update users set password_hash = $2, pass_epoch = pass_epoch + 1 where id = $1`, a.User.ID, newHash); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `delete from sessions where user_id = $1 and token_hash <> $2`, a.User.ID, a.SessionHash); err != nil {

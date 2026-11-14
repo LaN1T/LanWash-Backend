@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/subtle"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -62,11 +64,20 @@ func (s *Service) SubmitApplication(ctx context.Context, a *Actor, in Applicatio
 		if err := validateServiceInfo(svc.Name, svc.Price, svc.DurationMinutes, true); err != nil {
 			return domain.WashApplication{}, err
 		}
+		if domain.Len(domain.Trim(svc.Description)) > 200 {
+			return domain.WashApplication{}, domain.Invalid("Описание услуги должно содержать до 200 символов")
+		}
 		services = append(services, domain.WashApplicationService{Name: domain.Trim(svc.Name), Price: svc.Price,
 			Description: domain.Trim(svc.Description), Extra: svc.Extra, DurationMinutes: svc.DurationMinutes})
 	}
 	app := domain.WashApplication{ID: auth.RandomID("wash-application"), WashName: washName, Address: address, Posts: in.Posts,
 		Services: services, Status: domain.ApplicationPending, Description: description, PhotoPaths: []string{}}
+	// claimToken отдаётся только в этом ответе; в базе — его хэш. По нему заявитель один раз получит временный пароль.
+	claimToken, claimHash, err := auth.NewToken()
+	if err != nil {
+		return domain.WashApplication{}, err
+	}
+	app.ClaimToken = claimToken
 	var applicant *string
 	if a != nil && a.User.Role == domain.RoleOwner {
 		owner := a.User.Owner()
@@ -84,7 +95,7 @@ func (s *Service) SubmitApplication(ctx context.Context, a *Actor, in Applicatio
 			applicant = &a.User.ID
 		}
 	}
-	err := s.write(ctx, func(tx pgx.Tx, now int64) error {
+	err = s.write(ctx, func(tx pgx.Tx, now int64) error {
 		attach := func(id *string, kind string) (*string, error) {
 			if id == nil {
 				return nil, nil
@@ -111,27 +122,31 @@ func (s *Service) SubmitApplication(ctx context.Context, a *Actor, in Applicatio
 		}
 		app.CreatedAt = now
 		_, err = tx.Exec(ctx, `insert into wash_applications (id, applicant_id, contact_name, phone, wash_name, address, posts, services,
-			logo_media, photo_media, status, created_at, existing_owner_id, description, cover_media)
-			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'PENDING', $11, $12, $13, $14)`,
+			logo_media, photo_media, status, created_at, existing_owner_id, description, cover_media, claim_hash)
+			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'PENDING', $11, $12, $13, $14, $15)`,
 			app.ID, applicant, app.ContactName, app.Phone, app.WashName, app.Address, app.Posts, app.Services,
-			in.LogoMediaID, photos, now, app.ExistingOwnerID, app.Description, in.CoverMediaID)
+			in.LogoMediaID, photos, now, app.ExistingOwnerID, app.Description, in.CoverMediaID, claimHash)
 		return err
 	})
 	return app, err
 }
 
-func (s *Service) openApplications(apps []domain.WashApplication) []domain.WashApplication {
+// publicApplications прячет временный пароль: в снимке и по ids он не отдаётся, только флаг готовности.
+func publicApplications(apps []domain.WashApplication, now int64) []domain.WashApplication {
 	for i := range apps {
-		apps[i].TemporaryPassword = s.box.Open(apps[i].TemporaryPassword)
-		if apps[i].PhotoPaths == nil {
-			apps[i].PhotoPaths = []string{}
+		a := &apps[i]
+		a.CredentialsReady = a.Status == domain.ApplicationApproved && a.TemporaryPassword != "" && a.HasClaim &&
+			a.CredentialsExpiresAt != nil && *a.CredentialsExpiresAt > now
+		a.TemporaryPassword = ""
+		if a.PhotoPaths == nil {
+			a.PhotoPaths = []string{}
 		}
 	}
 	return apps
 }
 
-// LookupApplications — статус заявок по их id. Id знает только устройство, с которого заявку подали;
-// после одобрения заявитель видит здесь временный пароль владельца.
+// LookupApplications — статус заявок по их id. Id знает только устройство, с которого заявку подали.
+// Ответ без персональных данных и без пароля: пароль выдаёт ClaimCredentials по claimToken.
 func (s *Service) LookupApplications(ctx context.Context, ids []string) ([]domain.WashApplication, error) {
 	if len(ids) > 20 {
 		ids = ids[:20]
@@ -140,7 +155,88 @@ func (s *Service) LookupApplications(ctx context.Context, ids []string) ([]domai
 	if err != nil {
 		return nil, err
 	}
-	return s.openApplications(apps), nil
+	apps = publicApplications(apps, s.Now())
+	for i := range apps {
+		apps[i].ContactName, apps[i].Phone = "", ""
+	}
+	return apps, nil
+}
+
+type Credentials struct {
+	Phone             string `json:"phone"`
+	TemporaryPassword string `json:"temporaryPassword"`
+}
+
+var errCredentialsGone = &domain.Error{Status: 410,
+	Message: "Пароль уже получен или срок его выдачи истёк. Напишите в поддержку — администратор выдаст новый"}
+
+// ClaimCredentials выдаёт временный пароль владельца один раз — тому, у кого есть claimToken из ответа на подачу заявки.
+func (s *Service) ClaimCredentials(ctx context.Context, id, claimToken string) (Credentials, error) {
+	var out Credentials
+	err := db.Tx(ctx, s.pool, func(tx pgx.Tx) error {
+		now := s.Now()
+		var phone, sealed string
+		var hash []byte
+		var expires *int64
+		err := tx.QueryRow(ctx, `select phone, temporary_password, claim_hash, credentials_expires_at from wash_applications
+			where id = $1 and status = 'APPROVED' for update`, id).Scan(&phone, &sealed, &hash, &expires)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errCredentialsGone
+		}
+		if err != nil {
+			return err
+		}
+		if len(hash) == 0 || subtle.ConstantTimeCompare(hash, auth.HashToken(claimToken)) != 1 || sealed == "" ||
+			expires == nil || *expires <= now {
+			return errCredentialsGone
+		}
+		out = Credentials{Phone: phone, TemporaryPassword: s.box.Open(sealed)}
+		if out.TemporaryPassword == "" {
+			return errCredentialsGone
+		}
+		_, err = tx.Exec(ctx, `update wash_applications set temporary_password = '', credentials_claimed_at = $2 where id = $1`, id, now)
+		return err
+	})
+	return out, err
+}
+
+// ReissueOwnerPassword — администратор выдаёт владельцу из одобренной заявки новый временный пароль.
+// Старый пароль перестаёт работать, сессии владельца закрываются. Пароль показывается администратору один раз и не хранится.
+func (s *Service) ReissueOwnerPassword(ctx context.Context, a *Actor, id string) (Credentials, error) {
+	if err := requireRole(a, domain.RoleAdmin); err != nil {
+		return Credentials{}, err
+	}
+	var out Credentials
+	err := s.write(ctx, func(tx pgx.Tx, now int64) error {
+		var ownerID, phone string
+		err := tx.QueryRow(ctx, `select w.owner_id, u.phone from wash_applications app
+			join washes w on w.id = app.wash_id join users u on u.id = w.owner_id and u.role = 'OWNER'
+			where app.id = $1 and app.status = 'APPROVED'`, id).Scan(&ownerID, &phone)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.NotFound("Заявка не одобрена или владелец не найден")
+		}
+		if err != nil {
+			return err
+		}
+		temporary := auth.TemporaryPassword()
+		hash, err := auth.HashPassword(temporary)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `update users set password_hash = $2 where id = $1`, ownerID, hash); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `delete from sessions where user_id = $1`, ownerID); err != nil {
+			return err
+		}
+		// Невыданный пароль из заявки больше не действует.
+		if _, err := tx.Exec(ctx, `update wash_applications set temporary_password = '' where id = $1`, id); err != nil {
+			return err
+		}
+		out = Credentials{Phone: phone, TemporaryPassword: temporary}
+		return nil
+	})
+	return out, err
 }
 
 type DecisionInput struct {
@@ -269,8 +365,14 @@ func (s *Service) DecideApplication(ctx context.Context, a *Actor, id string, in
 				return err
 			}
 		}
+		var expires *int64
+		if temporary != "" {
+			expires = new(int64)
+			*expires = now + domain.CredentialsTTL
+		}
 		_, err = tx.Exec(ctx, `update wash_applications set status = 'APPROVED', latitude = $2, longitude = $3, wash_id = $4,
-			temporary_password = $5 where id = $1`, id, *in.Latitude, *in.Longitude, washID, s.box.Seal(temporary))
+			temporary_password = $5, credentials_expires_at = $6 where id = $1`, id, *in.Latitude, *in.Longitude, washID,
+			s.box.Seal(temporary), expires)
 		return err
 	})
 }

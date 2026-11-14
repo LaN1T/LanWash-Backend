@@ -33,6 +33,13 @@ func getAppointment(ctx context.Context, q db.Q, id string) (*domain.Appointment
 
 // availableBalance — бонусы клиента в сети за вычетом зарезервированных активными записями (AppSnapshot.availableBonusBalance).
 func availableBalance(ctx context.Context, q db.Q, userID, ownerID, excludeID string, now int64) (lots []domain.BonusLot, reserved int, err error) {
+	// Сначала сжечь истёкшие бонусы и снять резерв неявок этого клиента — как SnapshotMaintenance перед транзакцией в Kotlin.
+	if err = expireLots(ctx, q, now, userID, ownerID); err != nil {
+		return nil, 0, err
+	}
+	if err = cancelStale(ctx, q, now, userID, ""); err != nil {
+		return nil, 0, err
+	}
 	lots, err = db.All[domain.BonusLot](ctx, q, `select `+lotCols+` from bonus_lots where user_id = $1 and owner_id = $2 for update`, userID, ownerID)
 	if err != nil {
 		return nil, 0, err
@@ -54,6 +61,13 @@ func (s *Service) CreateAppointment(ctx context.Context, a *Actor, in CreateAppo
 			return err
 		}
 		if err := db.Lock(ctx, tx, ownerKey(wash.OwnerID), userKey(a.User.ID)); err != nil {
+			return err
+		}
+		// Неявки освобождают посты и время клиента до того, как считаются свободные слоты и пересечения.
+		if err := cancelStale(ctx, tx, now, a.User.ID, ""); err != nil {
+			return err
+		}
+		if err := cancelStale(ctx, tx, now, "", wash.ID); err != nil {
 			return err
 		}
 		if !wash.Published || !wash.Open {
@@ -89,14 +103,23 @@ func (s *Service) CreateAppointment(ctx context.Context, a *Actor, in CreateAppo
 		if !slices.Contains(domain.AvailableSlots(*wash, services, dayAppointments, in.StartAt, in.ServiceIDs, now), in.StartAt) {
 			return domain.Invalid("Это время уже занято или недоступно")
 		}
+		if in.StartAt >= domain.StartOfDay(now)+domain.BookingHorizonDays*domain.DayMillis {
+			return domain.Invalid(fmt.Sprintf("Записаться можно не дальше чем на %d дней вперёд", domain.BookingHorizonDays))
+		}
 		var overlap bool
+		var upcoming int
 		if err := tx.QueryRow(ctx, `select exists(select 1 from appointments where user_id = $1 and status = 'EXPECTED'
-			and $2 < start_at + duration_minutes * 60000 and start_at < $3)`,
-			a.User.ID, in.StartAt, in.StartAt+int64(duration)*60_000).Scan(&overlap); err != nil {
+			and $2 < start_at + duration_minutes * 60000 and start_at < $3),
+			(select count(*)::int from appointments where user_id = $1 and status = 'EXPECTED')`,
+			a.User.ID, in.StartAt, in.StartAt+int64(duration)*60_000).Scan(&overlap, &upcoming); err != nil {
 			return err
 		}
 		if overlap {
 			return domain.Invalid("У вас уже есть запись на это время")
+		}
+		if upcoming >= domain.MaxUpcomingBookings {
+			return domain.Invalid(fmt.Sprintf("У вас уже %d предстоящих записей. Отмените ненужную, чтобы записаться снова",
+				domain.MaxUpcomingBookings))
 		}
 		rules, err := rulesFor(ctx, tx, wash.OwnerID)
 		if err != nil {
@@ -221,6 +244,9 @@ func (s *Service) CompleteAppointment(ctx context.Context, a *Actor, id string, 
 		if err := db.Lock(ctx, tx, ownerKey(wash.OwnerID)); err != nil {
 			return err
 		}
+		if err := cancelStale(ctx, tx, now, "", wash.ID); err != nil {
+			return err
+		}
 		if booking, err = getAppointment(ctx, tx, id); err != nil {
 			return err
 		}
@@ -302,6 +328,13 @@ func (s *Service) SetArrival(ctx context.Context, a *Actor, id string, arrived b
 		if err := requireCashier(ctx, tx, a, booking.WashID); err != nil {
 			return err
 		}
+		// Неявку, которую тикер ещё не успел отменить, отметить заездом уже нельзя — как и раньше.
+		if err := cancelStale(ctx, tx, now, "", booking.WashID); err != nil {
+			return err
+		}
+		if booking, err = getAppointment(ctx, tx, id); err != nil {
+			return err
+		}
 		if booking.Status != domain.StatusExpected {
 			return domain.Invalid("Отметить заезд можно только у ожидающей записи")
 		}
@@ -324,6 +357,8 @@ func (s *Service) SetArrival(ctx context.Context, a *Actor, id string, arrived b
 }
 
 type WalkInInput struct {
+	// Pass — суточный QR клиента (lanwash:pass:…). ClientID — постоянный QR из приложений 1.4, только при LegacyClientQR.
+	Pass           string                `json:"pass"`
 	ClientID       string                `json:"clientId"`
 	ServiceIDs     []string              `json:"serviceIds"`
 	BonusSpend     int                   `json:"bonusSpend"`
@@ -339,6 +374,15 @@ func (s *Service) CompleteWalkIn(ctx context.Context, a *Actor, in WalkInInput) 
 	if a.User.WashID == nil {
 		return domain.Appointment{}, domain.Forbidden("Сотрудник не привязан к мойке")
 	}
+	if in.Pass != "" {
+		clientID, err := s.clientFromPass(ctx, in.Pass)
+		if err != nil {
+			return domain.Appointment{}, err
+		}
+		in.ClientID = clientID
+	} else if !s.cfg.LegacyClientQR {
+		return domain.Appointment{}, errLegacyClientQR
+	}
 	washID := *a.User.WashID
 	var visit domain.Appointment
 	err := s.write(ctx, func(tx pgx.Tx, now int64) error {
@@ -350,6 +394,9 @@ func (s *Service) CompleteWalkIn(ctx context.Context, a *Actor, in WalkInInput) 
 			return err
 		}
 		if err := db.Lock(ctx, tx, ownerKey(wash.OwnerID), userKey(in.ClientID)); err != nil {
+			return err
+		}
+		if err := cancelStale(ctx, tx, now, in.ClientID, ""); err != nil {
 			return err
 		}
 		client, err := db.One[domain.User](ctx, tx, `select `+userCols+` from users where id = $1 and role = 'CLIENT'`, in.ClientID)
@@ -453,16 +500,26 @@ func (s *Service) CompleteWalkIn(ctx context.Context, a *Actor, in WalkInInput) 
 
 // ClientCard — то, что нужно кассиру для визита без записи.
 type ClientCard struct {
-	Users         []domain.User             `json:"users"`
-	BonusLots     []domain.BonusLot         `json:"bonusLots"`
-	Subscriptions []domain.Subscription     `json:"subscriptions"`
-	Appointments  []domain.Appointment      `json:"appointments"`
-	Plans         []domain.SubscriptionPlan `json:"plans"`
+	Users         []domain.User         `json:"users"`
+	BonusLots     []domain.BonusLot     `json:"bonusLots"`
+	Subscriptions []domain.Subscription `json:"subscriptions"`
+	Appointments  []domain.Appointment  `json:"appointments"`
 }
 
-// ClientCard — данные клиента для визита без записи: имя, бонусы и абонементы в сети сотрудника, активные записи (для резерва бонусов).
+// ClientCard — карточка клиента по постоянному QR из приложений 1.4; работает, только пока включён LegacyClientQR.
 func (s *Service) ClientCard(ctx context.Context, a *Actor, clientID string) (ClientCard, error) {
-	card := ClientCard{Users: []domain.User{}, BonusLots: []domain.BonusLot{}, Subscriptions: []domain.Subscription{}, Appointments: []domain.Appointment{}, Plans: []domain.SubscriptionPlan{}}
+	if err := requireRole(a, domain.RoleEmployee); err != nil {
+		return ClientCard{}, err
+	}
+	if !s.cfg.LegacyClientQR {
+		return ClientCard{}, errLegacyClientQR
+	}
+	return s.clientCard(ctx, a, clientID)
+}
+
+// clientCard — данные клиента для визита без записи: имя, бонусы и абонементы в сети сотрудника, активные записи (для резерва бонусов).
+func (s *Service) clientCard(ctx context.Context, a *Actor, clientID string) (ClientCard, error) {
+	card := ClientCard{Users: []domain.User{}, BonusLots: []domain.BonusLot{}, Subscriptions: []domain.Subscription{}, Appointments: []domain.Appointment{}}
 	if err := requireRole(a, domain.RoleEmployee); err != nil {
 		return card, err
 	}
@@ -486,11 +543,8 @@ func (s *Service) ClientCard(ctx context.Context, a *Actor, clientID string) (Cl
 		and expires_at > $3 and remaining_visits > 0`, clientID, ownerID, now); err != nil {
 		return card, err
 	}
-	if err := load(ctx, s.pool, &card.Appointments, `select `+appointmentCols+` from appointments a where a.user_id = $1 and a.status = 'EXPECTED'
-		and a.start_at >= $2 and a.wash_id in (select id from washes where owner_id = $3)`, clientID, domain.StartOfDay(now), ownerID); err != nil {
-		return card, err
-	}
-	err := load(ctx, s.pool, &card.Plans, `select `+planCols+` from subscription_plans where owner_id = $1 and active order by price, created_at`, ownerID)
+	err := load(ctx, s.pool, &card.Appointments, `select `+appointmentCols+` from appointments a where a.user_id = $1 and a.status = 'EXPECTED'
+		and a.start_at >= $2 and a.wash_id in (select id from washes where owner_id = $3)`, clientID, domain.StartOfDay(now), ownerID)
 	return card, err
 }
 
@@ -551,6 +605,9 @@ func (s *Service) UseSubscription(ctx context.Context, a *Actor, appointmentID, 
 			return err
 		}
 		if err := db.Lock(ctx, tx, ownerKey(wash.OwnerID)); err != nil {
+			return err
+		}
+		if err := cancelStale(ctx, tx, now, a.User.ID, ""); err != nil {
 			return err
 		}
 		if booking, err = getAppointment(ctx, tx, appointmentID); err != nil {

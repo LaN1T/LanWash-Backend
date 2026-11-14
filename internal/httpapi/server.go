@@ -1,19 +1,29 @@
 package httpapi
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"html/template"
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/mixelka75/lanwash-backend/internal/app"
+	"github.com/mixelka75/lanwash-backend/internal/auth"
 	"github.com/mixelka75/lanwash-backend/internal/domain"
 	"github.com/mixelka75/lanwash-backend/internal/media"
+	"github.com/mixelka75/lanwash-backend/internal/payments"
 )
 
 type Config struct {
 	TrustProxy bool
+	// Metrics — счётчики запросов для /metrics; nil — не считать.
+	Metrics *Metrics
 	// CORSOrigins — origin сайтов, которым браузер разрешает вызывать API без токена (например, анкета мойки на лендинге).
 	CORSOrigins []string
 }
@@ -23,41 +33,62 @@ type Server struct {
 	cfg Config
 	log *slog.Logger
 
-	loginIP, loginPhone, register, anonymous, uploads *limiter
+	loginIP, loginPhone, loginFails, register, anonymous, uploads *limiter
+	// Лимиты на пользователя: поток записей, чеков, платежей и смен профиля раздувал бы снимки других пользователей.
+	bookings, receipts, payments, profile, password *limiter
 }
 
 func New(svc *app.Service, cfg Config, log *slog.Logger) http.Handler {
 	s := &Server{svc: svc, cfg: cfg, log: log,
-		loginIP:    newLimiter(30, time.Minute),
-		loginPhone: newLimiter(10, 15*time.Minute),
+		loginIP: newLimiter(30, time.Minute),
+		// Неудачные входы: по паре «телефон + IP» и общий потолок на телефон. Удачный вход пару сбрасывает,
+		// поэтому чужие попытки не запирают владельца номера после первых десяти.
+		loginFails: newLimiter(10, 15*time.Minute),
+		loginPhone: newLimiter(30, 15*time.Minute),
 		register:   newLimiter(10, time.Hour),
 		// Анкета мойки с сайта или из приложения: до 12 фото и сама заявка — запас на пару повторных попыток.
 		anonymous: newLimiter(60, time.Hour),
 		uploads:   newLimiter(120, time.Hour),
+		bookings:  newLimiter(30, time.Hour),
+		receipts:  newLimiter(20, time.Hour),
+		payments:  newLimiter(20, time.Hour),
+		profile:   newLimiter(20, time.Hour),
+		password:  newLimiter(10, 15*time.Minute),
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
+	// healthz проверяет и базу: контейнер без связи с PostgreSQL помечается нездоровым.
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.svc.Health(r.Context()); err != nil {
+			s.log.Error("healthz", "err", err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "db unavailable"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
 
 	mux.HandleFunc("POST /v1/auth/register", s.limit(s.register, s.handleRegister))
 	mux.HandleFunc("POST /v1/auth/login", s.limit(s.loginIP, s.handleLogin))
 	mux.HandleFunc("POST /v1/auth/logout", s.auth(s.handleLogout))
+	mux.HandleFunc("GET /v1/session", s.auth(s.handleSession))
 	mux.HandleFunc("GET /v1/snapshot", s.auth(s.handleSnapshot))
-	mux.HandleFunc("PATCH /v1/me", s.auth(s.handleUpdateProfile))
-	mux.HandleFunc("POST /v1/me/password", s.auth(s.handleChangePassword))
+	mux.HandleFunc("PATCH /v1/me", s.auth(s.limitUser(s.profile, s.handleUpdateProfile)))
+	mux.HandleFunc("POST /v1/me/password", s.auth(s.limitUser(s.password, s.handleChangePassword)))
 
 	mux.HandleFunc("POST /v1/cars", s.auth(s.handleAddCar))
 	mux.HandleFunc("POST /v1/cars/{id}/default", s.auth(s.handleDefaultCar))
 	mux.HandleFunc("DELETE /v1/cars/{id}", s.auth(s.handleDeleteCar))
 
-	mux.HandleFunc("POST /v1/appointments", s.auth(s.handleCreateAppointment))
+	mux.HandleFunc("POST /v1/appointments", s.auth(s.limitUser(s.bookings, s.handleCreateAppointment)))
 	mux.HandleFunc("POST /v1/appointments/{id}/cancel", s.auth(s.handleCancelAppointment))
 	mux.HandleFunc("POST /v1/appointments/{id}/complete", s.auth(s.handleCompleteAppointment))
 	mux.HandleFunc("POST /v1/appointments/{id}/subscription", s.auth(s.handleUseSubscription))
 	mux.HandleFunc("POST /v1/appointments/{id}/arrival", s.auth(s.handleArrival))
 	mux.HandleFunc("POST /v1/walk-ins", s.auth(s.handleWalkIn))
 	mux.HandleFunc("GET /v1/clients/{id}", s.auth(s.handleClientCard))
+	mux.HandleFunc("GET /v1/me/client-pass", s.auth(s.handleClientPass))
+	mux.HandleFunc("POST /v1/client-passes/resolve", s.auth(s.handleResolveClientPass))
 
-	mux.HandleFunc("POST /v1/receipts", s.auth(s.handleSubmitReceipt))
+	mux.HandleFunc("POST /v1/receipts", s.auth(s.limitUser(s.receipts, s.handleSubmitReceipt)))
 	mux.HandleFunc("POST /v1/receipts/{id}/decision", s.auth(s.handleDecideReceipt))
 
 	mux.HandleFunc("POST /v1/media", s.limit(s.uploads, s.optional(s.handleUpload)))
@@ -66,6 +97,8 @@ func New(svc *app.Service, cfg Config, log *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /v1/wash-applications", s.optional(s.handleSubmitApplication))
 	mux.HandleFunc("GET /v1/wash-applications", s.handleLookupApplications)
 	mux.HandleFunc("POST /v1/wash-applications/{id}/decision", s.auth(s.handleDecideApplication))
+	mux.HandleFunc("POST /v1/wash-applications/{id}/credentials", s.handleClaimCredentials)
+	mux.HandleFunc("POST /v1/wash-applications/{id}/temporary-password", s.auth(s.handleReissueOwnerPassword))
 	mux.HandleFunc("PATCH /v1/wash-applications/{id}", s.auth(s.handleUpdateApplication))
 
 	mux.HandleFunc("PATCH /v1/washes/{id}", s.auth(s.handleUpdateWash))
@@ -83,9 +116,15 @@ func New(svc *app.Service, cfg Config, log *slog.Logger) http.Handler {
 	mux.HandleFunc("GET /v1/washes/{id}/reviews", s.optional(s.handleReviews))
 	mux.HandleFunc("POST /v1/washes/{id}/reviews", s.auth(s.handleSubmitReview))
 	mux.HandleFunc("GET /v1/operations.csv", s.auth(s.handleExportCSV))
+	mux.HandleFunc("GET /v1/history/operations", s.auth(s.handleOperationsHistory))
+	mux.HandleFunc("GET /v1/history/appointments", s.auth(s.handleAppointmentsHistory))
 
-	mux.HandleFunc("POST /v1/subscriptions/activate", s.auth(s.handleActivateSubscription))
-	mux.HandleFunc("POST /v1/networks/activate", s.auth(s.handleActivateNetwork))
+	mux.HandleFunc("POST /v1/payments", s.auth(s.limitUser(s.payments, s.handleStartPayment)))
+	mux.HandleFunc("GET /v1/payments/{id}", s.auth(s.handlePaymentStatus))
+	mux.HandleFunc("POST /v1/payments/yookassa/webhook", s.handleYooKassaWebhook)
+	mux.HandleFunc("GET /pay/return/{id}", s.handleReturnPage)
+	mux.HandleFunc("GET /pay/test/{id}", s.handleTestGatewayPage)
+	mux.HandleFunc("POST /pay/test/{id}", s.handleTestGatewayAction)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, domain.NotFound("Не найдено"))
@@ -96,9 +135,17 @@ func New(svc *app.Service, cfg Config, log *slog.Logger) http.Handler {
 func ok(w http.ResponseWriter) { writeJSON(w, http.StatusOK, map[string]bool{"ok": true}) }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
-	var in struct{ App, Name, Phone, Password string }
+	var in struct {
+		App, Name, Phone, Password string
+		Cookie                     bool
+	}
 	if err := decode(w, r, &in); err != nil {
 		s.fail(w, r, err)
+		return
+	}
+	// Вход с cookie — только JSON-запросом: иначе форма чужого сайта могла бы войти в браузере жертвы в аккаунт атакующего.
+	if in.Cookie && !jsonBody(r) {
+		writeError(w, domain.Invalid("Некорректный запрос"))
 		return
 	}
 	res, err := s.svc.Register(r.Context(), app.App(in.App), in.Name, in.Phone, in.Password)
@@ -106,42 +153,111 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, res)
+	writeJSON(w, http.StatusCreated, s.deliverSession(w, res, in.Cookie))
 }
 
-func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	var in struct{ App, Phone, Password, UserID string }
-	if err := decode(w, r, &in); err != nil {
-		s.fail(w, r, err)
-		return
+// deliverSession: веб-клиент (cookie: true) получает сессию в HttpOnly-cookie и CSRF-токен в теле — токен сессии
+// в JavaScript не попадает. Остальные клиенты получают токен в теле, как раньше.
+func (s *Server) deliverSession(w http.ResponseWriter, res app.LoginResult, cookie bool) app.LoginResult {
+	if !cookie || res.Token == "" {
+		return res
 	}
-	if !s.loginPhone.allow(domain.NormalizePhone(in.Phone)) {
-		writeError(w, errTooMany)
-		return
-	}
-	res, err := s.svc.Login(r.Context(), app.App(in.App), in.Phone, in.Password, in.UserID)
-	if err != nil {
-		s.fail(w, r, err)
-		return
+	s.setSessionCookie(w, res.Token)
+	res.CSRFToken = s.svc.CSRFToken(auth.HashToken(res.Token))
+	res.Token = ""
+	return res
+}
+
+// handleSession — кто вошёл, и CSRF-токен для cookie-сессии (веб-приложение запрашивает его после перезагрузки страницы).
+func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
+	a := actorFrom(r)
+	res := app.LoginResult{User: &a.User}
+	if a.ViaCookie {
+		res.CSRFToken = s.svc.CSRFToken(a.SessionHash)
 	}
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if err := s.svc.Logout(r.Context(), actorFrom(r)); err != nil {
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		App, Phone, Password, UserID string
+		Cookie                       bool
+	}
+	if err := decode(w, r, &in); err != nil {
 		s.fail(w, r, err)
 		return
+	}
+	if in.Cookie && !jsonBody(r) {
+		writeError(w, domain.Invalid("Некорректный запрос"))
+		return
+	}
+	phone := domain.NormalizePhone(in.Phone)
+	pair := phone + "|" + s.clientIP(r)
+	if s.loginFails.blocked(pair) || s.loginPhone.blocked(phone) {
+		writeError(w, errTooMany)
+		return
+	}
+	res, err := s.svc.Login(r.Context(), app.App(in.App), in.Phone, in.Password, in.UserID)
+	if errors.Is(err, domain.ErrBadCredential) {
+		s.loginFails.fail(pair)
+		s.loginPhone.fail(phone)
+	}
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.loginFails.reset(pair)
+	writeJSON(w, http.StatusOK, s.deliverSession(w, res, in.Cookie))
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	a := actorFrom(r)
+	if err := s.svc.Logout(r.Context(), a); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if a.ViaCookie {
+		s.clearSessionCookie(w)
 	}
 	ok(w)
 }
 
+// handleSnapshot отдаёт снимок с ETag: приложения опрашивают его каждые 30 секунд, и если данные не менялись,
+// ответ — 304 без тела. Кэш браузера не используется (no-store): ETag клиент хранит сам и шлёт в If-None-Match.
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.svc.Snapshot(r.Context(), actorFrom(r))
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, snap)
+	body, err := json.Marshal(snap)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	sum := sha256.Sum256(body)
+	etag := `"` + base64.RawURLEncoding.EncodeToString(sum[:18]) + `"`
+	h := w.Header()
+	h.Set("ETag", etag)
+	h.Set("Cache-Control", "no-store")
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(append(body, '\n'))
+}
+
+// etagMatches понимает список значений и слабые ETag (W/"…"), которые могут добавить прокси при сжатии.
+func etagMatches(header, etag string) bool {
+	for _, v := range strings.Split(header, ",") {
+		v = strings.TrimPrefix(strings.TrimSpace(v), "W/")
+		if v == etag || v == "*" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
@@ -328,7 +444,8 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSubmitApplication(w http.ResponseWriter, r *http.Request) {
-	if actorFrom(r) == nil && !s.anonymous.allow(s.clientIP(r)) {
+	// Заявка без входа — лимит на IP, со входом — на пользователя.
+	if !s.anonymous.allow(s.applicantKey(r)) {
 		writeError(w, errTooMany)
 		return
 	}
@@ -358,6 +475,35 @@ func (s *Server) handleLookupApplications(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, apps)
+}
+
+// handleClaimCredentials — одноразовая выдача временного пароля владельца. Токен — в теле, а не в адресе:
+// адреса попадают в логи прокси и историю браузера.
+func (s *Server) handleClaimCredentials(w http.ResponseWriter, r *http.Request) {
+	if !s.anonymous.allow(s.clientIP(r)) {
+		writeError(w, errTooMany)
+		return
+	}
+	var in struct{ ClaimToken string }
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	creds, err := s.svc.ClaimCredentials(r.Context(), r.PathValue("id"), strings.TrimSpace(in.ClaimToken))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, creds)
+}
+
+func (s *Server) handleReissueOwnerPassword(w http.ResponseWriter, r *http.Request) {
+	creds, err := s.svc.ReissueOwnerPassword(r.Context(), actorFrom(r), r.PathValue("id"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, creds)
 }
 
 func (s *Server) handleDecideApplication(w http.ResponseWriter, r *http.Request) {
@@ -527,6 +673,32 @@ func (s *Server) handleClientCard(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, card)
 }
 
+// handleClientPass — сегодняшний личный QR клиента (одинаковый в Android и вебе).
+func (s *Server) handleClientPass(w http.ResponseWriter, r *http.Request) {
+	pass, err := s.svc.ClientPass(r.Context(), actorFrom(r))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, pass)
+}
+
+// handleResolveClientPass — карточка клиента по отсканированному личному QR. Код передаётся в теле, а не в URL,
+// чтобы не попадать в журналы прокси.
+func (s *Server) handleResolveClientPass(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Code string }
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	card, err := s.svc.ResolveClientPass(r.Context(), actorFrom(r), in.Code)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, card)
+}
+
 func (s *Server) handlePublishWash(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Published bool }
 	if err := decode(w, r, &in); err != nil {
@@ -550,40 +722,166 @@ func (s *Server) handleReviews(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
-	text, err := s.svc.ExportOperationsCSV(r.Context(), actorFrom(r))
+	started := false
+	err := s.svc.ExportOperationsCSV(r.Context(), actorFrom(r), w, func() {
+		started = true
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+	})
+	if err != nil && !started {
+		s.fail(w, r, err)
+	} else if err != nil {
+		// Заголовки уже ушли: обрыв видно по неполному файлу, причину — в логе.
+		s.log.Error("csv export", "route", r.Pattern, "err", err)
+	}
+}
+
+func (s *Server) handleOperationsHistory(w http.ResponseWriter, r *http.Request) {
+	before, limit := historyParams(r)
+	page, err := s.svc.OperationsHistory(r.Context(), actorFrom(r), before, limit)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) handleAppointmentsHistory(w http.ResponseWriter, r *http.Request) {
+	before, limit := historyParams(r)
+	page, err := s.svc.AppointmentsHistory(r.Context(), actorFrom(r), before, limit)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func historyParams(r *http.Request) (before int64, limit int) {
+	before, _ = strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+	limit, _ = strconv.Atoi(r.URL.Query().Get("limit"))
+	return before, limit
+}
+
+func (s *Server) handleStartPayment(w http.ResponseWriter, r *http.Request) {
+	var in app.PaymentInput
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	p, err := s.svc.StartPayment(r.Context(), actorFrom(r), in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, p)
+}
+
+func (s *Server) handlePaymentStatus(w http.ResponseWriter, r *http.Request) {
+	p, err := s.svc.PaymentStatus(r.Context(), actorFrom(r), r.PathValue("id"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+// handleYooKassaWebhook отвечает 200, только когда уведомление обработано; иначе ЮKassa повторит его.
+func (s *Server) handleYooKassaWebhook(w http.ResponseWriter, r *http.Request) {
+	var n payments.Notification
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&n); err != nil {
+		writeError(w, domain.Invalid("Некорректное уведомление"))
+		return
+	}
+	if err := s.svc.HandleYooKassaNotification(r.Context(), n); err != nil {
+		s.log.Error("yookassa webhook", "event", n.Event, "err", err)
+		writeError(w, err)
+		return
+	}
+	ok(w)
+}
+
+var pageTemplate = template.Must(template.New("page").Parse(`<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}}</title>
+<style>
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#f4f6fb;color:#151a2d;display:flex;min-height:100vh;align-items:center;justify-content:center}
+main{box-sizing:border-box;background:#fff;border-radius:24px;padding:28px 24px;max-width:380px;width:calc(100% - 32px);box-shadow:0 8px 30px rgba(21,26,45,.08)}
+h1{font-size:22px;margin:0 0 8px}p{color:#5b6178;line-height:1.45;margin:0 0 16px}.sum{font-size:30px;font-weight:700;color:#151a2d;margin:8px 0 20px}
+.badge{display:inline-block;background:#fff4d6;color:#7a5600;border-radius:999px;padding:4px 12px;font-size:13px;margin-bottom:12px}
+button,a.btn{display:block;width:100%;box-sizing:border-box;border:0;border-radius:16px;padding:15px;font-size:16px;font-weight:600;text-align:center;text-decoration:none;cursor:pointer;margin-top:10px}
+.primary{background:#2f5bff;color:#fff}.ghost{background:#eef1f8;color:#151a2d}
+</style></head><body><main>
+{{if .Test}}<span class="badge">Тестовый платёж — деньги не списываются</span>{{end}}
+<h1>{{.Title}}</h1><p>{{.Text}}</p>
+{{if .Amount}}<div class="sum">{{.Amount}} ₽</div>{{end}}
+{{if .Test}}<form method="post"><button class="primary" name="action" value="succeed">Оплатить</button>
+<button class="ghost" name="action" value="cancel">Отказаться</button></form>{{end}}
+{{if .AppURL}}<a class="btn primary" href="{{.AppURL}}">Вернуться в приложение</a>{{end}}
+</main></body></html>`))
+
+type page struct {
+	Title, Text string
+	Amount      int
+	Test        bool
+	AppURL      template.URL
+}
+
+func renderPage(w http.ResponseWriter, status int, p page) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	_, _ = io.WriteString(w, text)
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
+	w.WriteHeader(status)
+	_ = pageTemplate.Execute(w, p)
 }
 
-func (s *Server) handleActivateSubscription(w http.ResponseWriter, r *http.Request) {
-	var in app.ActivateSubscriptionInput
-	if err := decode(w, r, &in); err != nil {
-		s.fail(w, r, err)
-		return
-	}
-	subscription, err := s.svc.ActivateSubscription(r.Context(), actorFrom(r), in)
+// handleReturnPage — сюда провайдер возвращает после оплаты; кнопка открывает приложение, а оно само проверит статус.
+func (s *Server) handleReturnPage(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	scheme, err := s.svc.ReturnScheme(r.Context(), id)
 	if err != nil {
-		s.fail(w, r, err)
+		renderPage(w, http.StatusNotFound, page{Title: "Платёж не найден", Text: "Вернитесь в приложение LanWash."})
 		return
 	}
-	writeJSON(w, http.StatusCreated, subscription)
+	renderPage(w, http.StatusOK, page{Title: "Возвращаемся в приложение", Text: "Статус оплаты обновится в приложении через несколько секунд.",
+		AppURL: template.URL(scheme + "://payment/" + id)})
 }
 
-func (s *Server) handleActivateNetwork(w http.ResponseWriter, r *http.Request) {
-	var in app.ActivateNetworkInput
-	if err := decode(w, r, &in); err != nil {
-		s.fail(w, r, err)
-		return
-	}
-	network, err := s.svc.ActivateNetwork(r.Context(), actorFrom(r), in)
+func (s *Server) handleTestGatewayPage(w http.ResponseWriter, r *http.Request) {
+	p, err := s.svc.TestGatewayPayment(r.Context(), r.PathValue("id"))
 	if err != nil {
-		s.fail(w, r, err)
+		renderPage(w, http.StatusNotFound, page{Title: "Платёж не найден", Text: "Вернитесь в приложение и попробуйте ещё раз."})
 		return
 	}
-	writeJSON(w, http.StatusCreated, network)
+	if p.Status != string(payments.Pending) {
+		s.handleReturnPage(w, r)
+		return
+	}
+	renderPage(w, http.StatusOK, page{Title: "Оплата LanWash", Text: p.Description, Amount: p.Amount, Test: true})
+}
+
+func (s *Server) handleTestGatewayAction(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.svc.TestGatewayPayment(r.Context(), id); err != nil {
+		renderPage(w, http.StatusNotFound, page{Title: "Платёж не найден", Text: "Вернитесь в приложение и попробуйте ещё раз."})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	status := payments.Canceled
+	if r.FormValue("action") == "succeed" {
+		status = payments.Succeeded
+	}
+	if err := s.svc.ApplyPayment(r.Context(), id, status); err != nil {
+		s.log.Error("test gateway", "payment", id, "err", err)
+		renderPage(w, http.StatusInternalServerError, page{Title: "Не получилось", Text: internalMessage})
+		return
+	}
+	http.Redirect(w, r, "/pay/return/"+id, http.StatusSeeOther)
+}
+
+func (s *Server) applicantKey(r *http.Request) string {
+	if a := actorFrom(r); a != nil {
+		return "user:" + a.User.ID
+	}
+	return s.clientIP(r)
 }
