@@ -16,9 +16,11 @@ type Config struct {
 	MetricsAddr string
 	DatabaseURL string
 	PublicURL   string
-	AppSecret   string
-	MediaDir    string
-	TrustProxy  bool
+	// WebAppURL — адрес веб-приложения: туда браузер возвращается после оплаты из веба. Пусто — как у Android.
+	WebAppURL  string
+	AppSecret  string
+	MediaDir   string
+	TrustProxy bool
 	// LegacyClientQR — принимать постоянный QR клиента из приложений 1.4. По умолчанию включено на время перехода.
 	LegacyClientQR bool
 	// CORSOrigins — сайты, с которых браузер может звать API (анкета подключения мойки на лендинге).
@@ -72,6 +74,7 @@ func Load() (Config, error) {
 		MetricsAddr:         env("METRICS_ADDR", ""),
 		DatabaseURL:         env("DATABASE_URL", ""),
 		PublicURL:           strings.TrimRight(env("PUBLIC_URL", ""), "/"),
+		WebAppURL:           strings.TrimRight(env("WEB_APP_URL", "https://app.lanwash.ru"), "/"),
 		AppSecret:           env("APP_SECRET", ""),
 		MediaDir:            env("MEDIA_DIR", "/data/media"),
 		TrustProxy:          flag("TRUST_PROXY"),
@@ -93,6 +96,11 @@ func Load() (Config, error) {
 	u, err := url.Parse(c.PublicURL)
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return c, fmt.Errorf("PUBLIC_URL должен быть адресом сервера, например https://api.example.ru")
+	}
+	if c.WebAppURL != "" {
+		if w, err := url.Parse(c.WebAppURL); err != nil || w.Host == "" || (w.Scheme != "https" && w.Scheme != "http") {
+			return c, fmt.Errorf("WEB_APP_URL должен быть адресом веб-приложения, например https://app.lanwash.ru")
+		}
 	}
 	if (c.YooKassaShopID == "") != (c.YooKassaSecretKey == "") {
 		return c, errors.New("для ЮKassa нужны оба значения: YOOKASSA_SHOP_ID и YOOKASSA_SECRET_KEY")

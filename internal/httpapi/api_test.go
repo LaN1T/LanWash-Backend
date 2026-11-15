@@ -35,6 +35,7 @@ type env struct {
 	t     *testing.T
 	url   string
 	svc   *app.Service
+	pool  *pgxpool.Pool
 	clock *atomic.Int64
 }
 
@@ -80,7 +81,7 @@ func setupWith(t *testing.T, provider func(publicURL string) payments.Provider, 
 	}
 	box, _ := auth.NewBox(strings.Repeat("s", 32))
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	e := &env{t: t, clock: &atomic.Int64{}}
+	e := &env{t: t, pool: pool, clock: &atomic.Int64{}}
 	e.clock.Store(start)
 	var handler http.Handler
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.ServeHTTP(w, r) }))

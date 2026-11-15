@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"net/url"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -14,9 +15,11 @@ import (
 )
 
 type Payment struct {
-	ID              string  `json:"id" db:"id"`
-	UserID          string  `json:"-" db:"user_id"`
-	App             string  `json:"-" db:"app"`
+	ID     string `json:"id" db:"id"`
+	UserID string `json:"-" db:"user_id"`
+	App    string `json:"-" db:"app"`
+	// Web — платёж начат в веб-приложении (cookie-сессия): после оплаты возвращаемся в браузер, а не в Android.
+	Web             bool    `json:"-" db:"web"`
 	Kind            string  `json:"kind" db:"kind"`
 	OwnerID         string  `json:"ownerId" db:"owner_id"`
 	PlanID          *string `json:"planId" db:"plan_id"`
@@ -34,7 +37,7 @@ type Payment struct {
 	PlanTerms *domain.SubscriptionPlan `json:"-" db:"plan_terms"`
 }
 
-const paymentCols = `id, user_id, app, kind, owner_id, plan_id, network_name, amount, description, status, provider, provider_payment_id,
+const paymentCols = `id, user_id, app, web, kind, owner_id, plan_id, network_name, amount, description, status, provider, provider_payment_id,
 	confirmation_url, result_id, created_at, plan_terms`
 
 type PaymentInput struct {
@@ -45,13 +48,20 @@ type PaymentInput struct {
 	NetworkName string `json:"networkName"`
 }
 
+// errPaymentsOff — оплата не настроена на сервере: нет ключей ЮKassa и тестовый шлюз выключен.
+var errPaymentsOff = &domain.Error{Status: 503, Message: "Оплата пока недоступна"}
+
 // StartPayment проверяет условия покупки, создаёт платёж у провайдера и возвращает ссылку на страницу оплаты.
 func (s *Service) StartPayment(ctx context.Context, a *Actor, in PaymentInput) (Payment, error) {
 	if a == nil {
 		return Payment{}, domain.ErrSignIn
 	}
-	p := Payment{ID: auth.RandomID("payment"), UserID: a.User.ID, App: string(a.App), Kind: in.Kind, Status: string(payments.Pending),
-		Provider: s.provider.Name()}
+	// Без ЮKassa и тестового шлюза оплата не начинается: платёж не создаётся, человек сразу видит причину.
+	if s.provider.Name() == (payments.Disabled{}).Name() {
+		return Payment{}, errPaymentsOff
+	}
+	p := Payment{ID: auth.RandomID("payment"), UserID: a.User.ID, App: string(a.App), Web: a.ViaCookie && s.cfg.WebAppURL != "",
+		Kind: in.Kind, Status: string(payments.Pending), Provider: s.provider.Name()}
 	var existing *Payment
 	err := s.write(ctx, func(tx pgx.Tx, now int64) error {
 		switch in.Kind {
@@ -127,9 +137,9 @@ func (s *Service) StartPayment(ctx context.Context, a *Actor, in PaymentInput) (
 			return domain.Invalid("Неизвестный тип платежа")
 		}
 		p.CreatedAt = now
-		_, err := tx.Exec(ctx, `insert into payments (id, user_id, app, kind, owner_id, plan_id, network_name, amount, description, status, provider,
-			created_at, updated_at, plan_terms) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', $10, $11, $11, $12)`,
-			p.ID, p.UserID, p.App, p.Kind, p.OwnerID, p.PlanID, p.NetworkName, p.Amount, p.Description, p.Provider, now, p.PlanTerms)
+		_, err := tx.Exec(ctx, `insert into payments (id, user_id, app, web, kind, owner_id, plan_id, network_name, amount, description, status,
+			provider, created_at, updated_at, plan_terms) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', $11, $12, $12, $13)`,
+			p.ID, p.UserID, p.App, p.Web, p.Kind, p.OwnerID, p.PlanID, p.NetworkName, p.Amount, p.Description, p.Provider, now, p.PlanTerms)
 		return err
 	})
 	if err != nil {
@@ -139,7 +149,7 @@ func (s *Service) StartPayment(ctx context.Context, a *Actor, in PaymentInput) (
 		return *existing, nil
 	}
 	created, err := s.provider.Create(ctx, payments.CreateRequest{PaymentID: p.ID, Amount: p.Amount, Description: p.Description,
-		ReturnURL: strings.TrimRight(s.cfg.PublicURL, "/") + "/pay/return/" + p.ID, CustomerPhone: a.User.Phone})
+		ReturnURL: s.returnURL(p), CustomerPhone: a.User.Phone})
 	if err != nil {
 		s.log.Error("payment create", "payment", p.ID, "provider", p.Provider, "err", err)
 		_, _ = s.pool.Exec(ctx, `update payments set status = 'canceled', updated_at = $2 where id = $1`, p.ID, s.Now())
@@ -301,15 +311,40 @@ func (s *Service) TestGatewayPayment(ctx context.Context, id string) (*Payment, 
 }
 
 // ReturnScheme — куда страница возврата отправляет пользователя после оплаты.
-func (s *Service) ReturnScheme(ctx context.Context, id string) (string, error) {
+// returnURL — куда провайдер возвращает после оплаты: в веб-приложение сразу на его страницу платежа,
+// для Android — на страницу сервера со ссылкой в приложение.
+func (s *Service) returnURL(p Payment) string {
+	if p.Web {
+		return s.cfg.WebAppURL + "/payments/" + url.PathEscape(p.ID)
+	}
+	return strings.TrimRight(s.cfg.PublicURL, "/") + "/pay/return/" + url.PathEscape(p.ID)
+}
+
+// WebReturnOrigin — origin веб-приложения, куда вернётся оплата из браузера (для CSP страницы оплаты); пусто для Android.
+func (s *Service) WebReturnOrigin(p Payment) string {
+	if !p.Web {
+		return ""
+	}
+	u, err := url.Parse(s.cfg.WebAppURL)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// ReturnTarget — куда вернуть после оплаты: адрес веб-приложения (web = true) или ссылка Android-приложения.
+func (s *Service) ReturnTarget(ctx context.Context, id string) (target string, web bool, err error) {
 	p, err := s.getPayment(ctx, id)
 	if err != nil {
-		return "", err
+		return "", false, err
+	}
+	if p.Web {
+		return s.returnURL(*p), true, nil
 	}
 	if p.App == string(AppBusiness) {
-		return "ru.lanwash.business", nil
+		return "ru.lanwash.business://payment/" + p.ID, false, nil
 	}
-	return "ru.lanwash.app", nil
+	return "ru.lanwash.app://payment/" + p.ID, false, nil
 }
 
 // pollPendingPayments подстраховывает потерянные вебхуки: раз в тик спрашивает провайдера о свежих платежах.

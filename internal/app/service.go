@@ -52,7 +52,9 @@ type Actor struct {
 const MaxSessionAge = 365 * 24 * time.Hour
 
 type Config struct {
-	PublicURL     string // https://api.example.ru — для ссылок на оплату и возврат
+	PublicURL string // https://api.example.ru — для ссылок на оплату и возврат
+	// WebAppURL — адрес веб-приложения (https://app.lanwash.ru): туда возвращается браузер после оплаты из веба.
+	WebAppURL     string
 	SessionTTL    time.Duration
 	PaymentWindow time.Duration // сколько ждать оплату, прежде чем перестать опрашивать провайдера
 	// LegacyClientQR — принимать постоянный QR lanwash:client:<id> из приложений 1.4 (GET /v1/clients/{id}, визит по clientId).

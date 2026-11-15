@@ -49,6 +49,7 @@ deploy/          Caddyfile и скрипт резервного копирова
 | Переменная | Назначение |
 | --- | --- |
 | `PUBLIC_URL` | внешний адрес API для ссылок оплаты, например `https://api.example.ru` |
+| `WEB_APP_URL` | адрес веб-приложения, по умолчанию `https://app.lanwash.ru`: после оплаты из браузера провайдер возвращает на `WEB_APP_URL/payments/<id>`. Пусто — веб-платежи возвращаются как из Android |
 | `POSTGRES_PASSWORD` | пароль базы в `compose.yml` |
 | `APP_SECRET` | 32+ символа: шифрует временные пароли, подписывает CSRF-токены и личные QR клиентов. Смена ключа делает невыдаваемыми уже выданные временные пароли и сбрасывает QR |
 | `YOOKASSA_SHOP_ID`, `YOOKASSA_SECRET_KEY` | ключи магазина ЮKassa (тестового или боевого) |
@@ -63,7 +64,7 @@ deploy/          Caddyfile и скрипт резервного копирова
 Какой способ оплаты работает:
 - есть ключи ЮKassa — ЮKassa;
 - ключей нет, но `PAYMENTS_TEST_GATEWAY=true` — тестовый шлюз;
-- иначе оплата отключена.
+- иначе оплата отключена: `POST /v1/payments` сразу отвечает `503` «Оплата пока недоступна» и платёж не создаёт.
 
 ## Запуск
 
@@ -149,7 +150,9 @@ devbox run "docker compose -p lanwash-backend-test -f compose.test.yml run --rm 
 - файлы сборки с хешем (`/assets/`) кэшируются на год, страницы — `no-cache`;
 - сжатие CSS, JS, SVG и шрифтов (раньше сжимался только HTML);
 - фото до 10 МБ через app.lanwash.ru (раньше nginx отклонял запросы больше 1 МБ);
-- версия nginx не раскрывается.
+- версия nginx не раскрывается;
+- статика сжимается и за Caddy (`gzip_proxied any`: Caddy добавляет заголовок `Via`, без этой строки nginx не сжимал);
+- у `/v1/` и `/pay/` заголовки безопасности ставит API, nginx добавляет только HSTS, без дублей.
 
 Перед выкладкой проверьте конфиги на devbox: `devbox run "deploy/nginx/check.sh"` проверяет синтаксис и заголовки на nginx той же версии. Затем на сервере:
 
@@ -161,22 +164,31 @@ nginx -t && systemctl reload nginx
 
 Строки `# managed by Certbot` совпадают с текущими; если certbot перевыпустит сертификат с другими путями, перенесите их.
 
-Конфиг внешнего Caddy — [deploy/front/Caddyfile](deploy/front/Caddyfile). По сравнению с сервером в нём добавлен редирект `www.lanwash.ru` → `lanwash.ru`: сейчас www открывает пустую страницу. Применение: скопировать в `/opt/lanwash-caddy-test/Caddyfile` и выполнить `docker exec lanwash-caddy caddy reload --config /etc/caddy/Caddyfile`.
+Конфиг внешнего Caddy — [deploy/front/Caddyfile](deploy/front/Caddyfile), совпадает с сервером. Сертификаты выпускает certbot, `/etc/letsencrypt` смонтирован в контейнер. `www.lanwash.ru` перенаправляется на `lanwash.ru` с тем же сертификатом. Применение:
+
+```bash
+cd /opt/lanwash-caddy-test
+docker run --rm --network none -v $PWD/Caddyfile.new:/etc/caddy/Caddyfile:ro -v /etc/letsencrypt:/etc/letsencrypt:ro caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile
+cat Caddyfile.new > Caddyfile   # не mv: файл смонтирован в контейнер, новый inode контейнер не увидит
+docker exec lanwash-caddy caddy reload --config /etc/caddy/Caddyfile
+```
+
+`caddy fmt` портит кириллицу в комментариях: отступы в файле — табы, форматировать его не нужно.
 
 ## Резервные копии
 
-[deploy/backup.sh](deploy/backup.sh) делает на сервере:
+На боевом сервере ежедневную копию делает таймер systemd `lanwash-backup.timer` (03:17 MSK): дамп базы и фото шифруются и загружаются на Яндекс Диск скриптом `/usr/local/sbin/lanwash-backup-yandex`. Контейнер `lanwash-backend-postgres-1` и том `lanwash-backend_media`, с которыми он работает, задаются именем проекта compose; при переименовании каталога стека поправьте `BACKUP_PROJECT_NAME`. Журнал: `journalctl -u lanwash-backup.service`. cron на сервере не установлен.
+
+[deploy/backup.sh](deploy/backup.sh) — локальная копия на самом сервере, например перед миграцией базы:
 - дамп базы `pg_dump -Fc`;
 - архив тома с фото;
-- проверку, что дамп читается.
-
-Копии старше 14 дней (`KEEP_DAYS`) удаляются. Запуск по расписанию — из каталога стека, например cron в 03:17:
+- проверка, что дамп читается.
 
 ```bash
-17 3 * * * cd /opt/lanwash-backend && ./deploy/backup.sh /var/backups/lanwash >> /var/log/lanwash-backup.log 2>&1
+cd /opt/lanwash-backend && ./deploy/backup.sh /var/backups/lanwash
 ```
 
-Храните копии и на другой машине: копия на том же диске не спасёт при потере сервера.
+Копии старше 14 дней (`KEEP_DAYS`) удаляются при следующем запуске. Копия на том же диске не спасёт при потере сервера, поэтому основная — на Яндекс Диске.
 
 **Проверка восстановления** — на отдельной базе, рабочая не затрагивается:
 

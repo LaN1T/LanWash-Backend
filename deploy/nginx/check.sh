@@ -22,6 +22,7 @@ for site in lanwash-app; do
   echo "font" > "$tmp/www/$site/current/fonts/f.ttf"
 done
 echo "self.addEventListener('install', () => {})" > "$tmp/www/lanwash-app/current/sw.js"
+echo "document.documentElement.dataset.theme = 'light'" > "$tmp/www/lanwash-app/current/theme.js"
 chmod -R a+rX "$tmp"
 
 name=lanwash-nginx-check-$$
@@ -36,15 +37,30 @@ sleep 1
 curl() { docker run --rm --network "container:$name" curlimages/curl:8.10.1 "$@"; }
 
 fail=0
+# Запросы как от Caddy на сервере: с заголовком Via (без gzip_proxied nginx такие ответы не сжимает).
+headers_of() { curl -sk -o /dev/null -D - -H "Host: $1" -H "Accept-Encoding: gzip" -H "Via: 2.0 Caddy" "https://127.0.0.1:8081$2"; }
 # expect <хост> <путь> <ожидаемый код> <строка, которая должна быть в заголовках>...
 expect() {
   local host=$1 path=$2 code=$3
   shift 3
   local headers
-  headers=$(curl -sk -o /dev/null -D - -H "Host: $host" -H "Accept-Encoding: gzip" "https://127.0.0.1:8081$path")
+  headers=$(headers_of "$host" "$path")
   for want in "HTTP/1.1 $code" "$@"; do
     if ! grep -qiF -- "$want" <<<"$headers"; then
       echo "FAIL $host$path: нет «$want»"
+      fail=1
+    fi
+  done
+}
+# absent <хост> <путь> <строка, которой не должно быть в заголовках>...
+absent() {
+  local host=$1 path=$2
+  shift 2
+  local headers
+  headers=$(headers_of "$host" "$path")
+  for unwanted in "$@"; do
+    if grep -qiF -- "$unwanted" <<<"$headers"; then
+      echo "FAIL $host$path: лишний «$unwanted»"
       fail=1
     fi
   done
@@ -54,7 +70,14 @@ expect app.lanwash.ru / 200 "no-store" "${security[@]}"
 expect app.lanwash.ru /visits/123 200 "no-store" "${security[@]}"
 expect app.lanwash.ru /sw.js 200 "no-store" "${security[@]}"
 expect app.lanwash.ru /assets/app-1a2b3c.js 200 "immutable" "Content-Encoding" "${security[@]}"
+expect app.lanwash.ru /theme.js 200 "Cache-Control: no-cache" "${security[@]}"
+expect app.lanwash.ru /fonts/f.ttf 200 "max-age=604800" "${security[@]}"
 expect app.lanwash.ru /assets/old-chunk.js 404 "${security[@]}"
+# API в контейнере не запущен (502), но заголовки nginx видны: только HSTS, остальные API ставит сам.
+expect app.lanwash.ru /v1/snapshot 502 "Strict-Transport-Security: max-age=31536000"
+absent app.lanwash.ru /v1/snapshot "frame-ancestors" "X-Content-Type-Options" "Permissions-Policy"
+expect app.lanwash.ru /pay/return/1 502 "Strict-Transport-Security: max-age=31536000"
+absent app.lanwash.ru /pay/return/1 "frame-ancestors" "X-Content-Type-Options" "Permissions-Policy"
 if curl -sk -o /dev/null -D - -H "Host: app.lanwash.ru" https://127.0.0.1:8081/ | grep -qi 'Server: nginx/'; then
   echo "FAIL: версия nginx в заголовке Server"
   fail=1

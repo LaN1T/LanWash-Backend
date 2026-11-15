@@ -825,12 +825,19 @@ type page struct {
 	Amount      int
 	Test        bool
 	AppURL      template.URL
+	// FormTarget — ещё один адрес, куда может привести отправка формы. Браузер проверяет form-action и для
+	// переадресаций после POST: оплата из веба уходит с тестовой страницы в веб-приложение на другом домене.
+	FormTarget string
 }
 
 func renderPage(w http.ResponseWriter, status int, p page) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
+	formAction := "'self'"
+	if p.FormTarget != "" {
+		formAction += " " + p.FormTarget
+	}
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action "+formAction)
 	w.WriteHeader(status)
 	_ = pageTemplate.Execute(w, p)
 }
@@ -838,13 +845,18 @@ func renderPage(w http.ResponseWriter, status int, p page) {
 // handleReturnPage — сюда провайдер возвращает после оплаты; кнопка открывает приложение, а оно само проверит статус.
 func (s *Server) handleReturnPage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	scheme, err := s.svc.ReturnScheme(r.Context(), id)
+	target, web, err := s.svc.ReturnTarget(r.Context(), id)
 	if err != nil {
 		renderPage(w, http.StatusNotFound, page{Title: "Платёж не найден", Text: "Вернитесь в приложение LanWash."})
 		return
 	}
+	// Оплата из браузера: возвращаемся в веб-приложение, его страница сама проверит статус.
+	if web {
+		http.Redirect(w, r, target, http.StatusSeeOther)
+		return
+	}
 	renderPage(w, http.StatusOK, page{Title: "Возвращаемся в приложение", Text: "Статус оплаты обновится в приложении через несколько секунд.",
-		AppURL: template.URL(scheme + "://payment/" + id)})
+		AppURL: template.URL(target)})
 }
 
 func (s *Server) handleTestGatewayPage(w http.ResponseWriter, r *http.Request) {
@@ -857,7 +869,8 @@ func (s *Server) handleTestGatewayPage(w http.ResponseWriter, r *http.Request) {
 		s.handleReturnPage(w, r)
 		return
 	}
-	renderPage(w, http.StatusOK, page{Title: "Оплата LanWash", Text: p.Description, Amount: p.Amount, Test: true})
+	renderPage(w, http.StatusOK, page{Title: "Оплата LanWash", Text: p.Description, Amount: p.Amount, Test: true,
+		FormTarget: s.svc.WebReturnOrigin(*p)})
 }
 
 func (s *Server) handleTestGatewayAction(w http.ResponseWriter, r *http.Request) {

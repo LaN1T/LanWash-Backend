@@ -72,7 +72,7 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	pay := provider(cfg)
-	svc := app.New(pool, box, &media.Store{Dir: cfg.MediaDir}, pay, app.Config{PublicURL: cfg.PublicURL, LegacyClientQR: cfg.LegacyClientQR}, log)
+	svc := app.New(pool, box, &media.Store{Dir: cfg.MediaDir}, pay, app.Config{PublicURL: cfg.PublicURL, WebAppURL: cfg.WebAppURL, LegacyClientQR: cfg.LegacyClientQR}, log)
 	log.Info("starting", "addr", cfg.ListenAddr, "payments", pay.Name())
 
 	go func() {

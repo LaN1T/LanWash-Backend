@@ -213,3 +213,26 @@ func TestLoginProtection(t *testing.T) {
 		t.Fatalf("after 10 more failures: HTTP %d", code)
 	}
 }
+
+// Без ЮKassa и тестового шлюза оплата не начинается: понятный ответ вместо «попробуйте позже» и без отменённых платежей в базе.
+func TestPaymentsDisabled(t *testing.T) {
+	e := setup(t, func(string) payments.Provider { return payments.Disabled{} })
+	w := e.onboard()
+	plan := e.plan(w)
+	for _, c := range []struct {
+		token string
+		body  map[string]string
+	}{
+		{w.client, map[string]string{"kind": "subscription", "planId": plan.ID}},
+		{w.owner, map[string]string{"kind": "network", "networkName": "Чистые колёса"}},
+	} {
+		code, raw := e.send(http.MethodPost, "/v1/payments", c.token, c.body, nil)
+		if code != http.StatusServiceUnavailable || !strings.Contains(raw, "Оплата пока недоступна") {
+			t.Fatalf("%s: HTTP %d %s", c.body["kind"], code, raw)
+		}
+	}
+	var count int
+	if err := e.pool.QueryRow(context.Background(), `select count(*) from payments`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("payments in db: %d, %v", count, err)
+	}
+}
