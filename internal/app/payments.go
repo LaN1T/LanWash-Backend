@@ -56,6 +56,9 @@ func (s *Service) StartPayment(ctx context.Context, a *Actor, in PaymentInput) (
 	if a == nil {
 		return Payment{}, domain.ErrSignIn
 	}
+	if in.Kind == "network" {
+		return Payment{}, &domain.Error{Status: 410, Message: "Разовая оплата сети отключена. Обновите приложение: теперь действует месячный тариф и оплата по счёту"}
+	}
 	// Без ЮKassa и тестового шлюза оплата не начинается: платёж не создаётся, человек сразу видит причину.
 	if s.provider.Name() == (payments.Disabled{}).Name() {
 		return Payment{}, errPaymentsOff

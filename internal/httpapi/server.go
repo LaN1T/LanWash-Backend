@@ -79,6 +79,10 @@ func New(svc *app.Service, cfg Config, log *slog.Logger) http.Handler {
 	mux.HandleFunc("DELETE /v1/cars/{id}", s.auth(s.handleDeleteCar))
 
 	mux.HandleFunc("POST /v1/appointments", s.auth(s.limitUser(s.bookings, s.handleCreateAppointment)))
+	mux.HandleFunc("GET /v1/washes/{id}/schedule", s.auth(s.handleSchedule))
+	mux.HandleFunc("GET /v1/washes/{id}/clients", s.auth(s.limitUser(s.bookings, s.handleScheduleClient)))
+	mux.HandleFunc("POST /v1/washes/{id}/appointments", s.auth(s.limitUser(s.bookings, s.handleCreateManagedAppointment)))
+	mux.HandleFunc("PATCH /v1/appointments/{id}/time", s.auth(s.limitUser(s.bookings, s.handleRescheduleAppointment)))
 	mux.HandleFunc("POST /v1/appointments/{id}/cancel", s.auth(s.handleCancelAppointment))
 	mux.HandleFunc("POST /v1/appointments/{id}/complete", s.auth(s.handleCompleteAppointment))
 	mux.HandleFunc("POST /v1/appointments/{id}/subscription", s.auth(s.handleUseSubscription))
@@ -107,18 +111,26 @@ func New(svc *app.Service, cfg Config, log *slog.Logger) http.Handler {
 	mux.HandleFunc("PATCH /v1/services/{id}", s.auth(s.handleUpdateService))
 	mux.HandleFunc("POST /v1/washes/{id}/employees", s.auth(s.handleAddEmployee))
 	mux.HandleFunc("POST /v1/employees/{id}/active", s.auth(s.handleEmployeeActive))
+	mux.HandleFunc("PUT /v1/employees/{id}/availability", s.auth(s.handleSetAvailability))
+	mux.HandleFunc("DELETE /v1/employees/{id}/availability/{day}", s.auth(s.handleDeleteAvailability))
 	mux.HandleFunc("PUT /v1/loyalty-rules", s.auth(s.handleLoyaltyRules))
 	mux.HandleFunc("POST /v1/subscription-plans", s.auth(s.handleSavePlan))
 	mux.HandleFunc("PATCH /v1/subscription-plans/{id}", s.auth(s.handleSavePlan))
 	mux.HandleFunc("PATCH /v1/admin/washes/{id}", s.auth(s.handleAdminUpdateWash))
 	mux.HandleFunc("POST /v1/washes/{id}/published", s.auth(s.handlePublishWash))
 	mux.HandleFunc("POST /v1/complaints/{id}/resolve", s.auth(s.handleResolveComplaint))
+	mux.HandleFunc("GET /v1/reviews", s.auth(s.handleOwnerReviews))
+	mux.HandleFunc("PUT /v1/reviews/{id}/reply", s.auth(s.handleReplyReview))
 	mux.HandleFunc("GET /v1/washes/{id}/reviews", s.optional(s.handleReviews))
 	mux.HandleFunc("POST /v1/washes/{id}/reviews", s.auth(s.handleSubmitReview))
 	mux.HandleFunc("GET /v1/operations.csv", s.auth(s.handleExportCSV))
 	mux.HandleFunc("GET /v1/history/operations", s.auth(s.handleOperationsHistory))
 	mux.HandleFunc("GET /v1/history/appointments", s.auth(s.handleAppointmentsHistory))
 
+	mux.HandleFunc("POST /v1/network", s.auth(s.limitUser(s.payments, s.handleActivateNetwork)))
+	mux.HandleFunc("GET /v1/network-invoices", s.auth(s.handleNetworkInvoices))
+	mux.HandleFunc("POST /v1/network-invoices", s.auth(s.limitUser(s.payments, s.handleCreateNetworkInvoice)))
+	mux.HandleFunc("POST /v1/network-invoices/{id}/paid", s.auth(s.handleNetworkInvoicePaid))
 	mux.HandleFunc("POST /v1/payments", s.auth(s.limitUser(s.payments, s.handleStartPayment)))
 	mux.HandleFunc("GET /v1/payments/{id}", s.auth(s.handlePaymentStatus))
 	mux.HandleFunc("POST /v1/payments/yookassa/webhook", s.handleYooKassaWebhook)
@@ -329,6 +341,71 @@ func (s *Server) handleCreateAppointment(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusCreated, appt)
+}
+
+func (s *Server) handleSchedule(w http.ResponseWriter, r *http.Request) {
+	schedule, err := s.svc.Schedule(r.Context(), actorFrom(r), r.PathValue("id"), r.URL.Query().Get("from"), r.URL.Query().Get("to"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, schedule)
+}
+
+func (s *Server) handleScheduleClient(w http.ResponseWriter, r *http.Request) {
+	client, err := s.svc.ScheduleClient(r.Context(), actorFrom(r), r.PathValue("id"), r.URL.Query().Get("phone"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, client)
+}
+
+func (s *Server) handleCreateManagedAppointment(w http.ResponseWriter, r *http.Request) {
+	var in app.ManagedAppointmentInput
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	in.WashID = r.PathValue("id")
+	appt, err := s.svc.CreateManagedAppointment(r.Context(), actorFrom(r), in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, appt)
+}
+
+func (s *Server) handleRescheduleAppointment(w http.ResponseWriter, r *http.Request) {
+	var in app.RescheduleInput
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	appt, err := s.svc.RescheduleAppointment(r.Context(), actorFrom(r), r.PathValue("id"), in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, appt)
+}
+
+func (s *Server) handleSetAvailability(w http.ResponseWriter, r *http.Request) {
+	var in app.AvailabilityInput
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	availability, err := s.svc.SetAvailability(r.Context(), actorFrom(r), r.PathValue("id"), in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, availability)
+}
+
+func (s *Server) handleDeleteAvailability(w http.ResponseWriter, r *http.Request) {
+	s.simple(w, r, s.svc.DeleteAvailability(r.Context(), actorFrom(r), r.PathValue("id"), r.PathValue("day")))
 }
 
 func (s *Server) handleCancelAppointment(w http.ResponseWriter, r *http.Request) {
@@ -721,6 +798,29 @@ func (s *Server) handleReviews(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, reviews)
 }
 
+func (s *Server) handleOwnerReviews(w http.ResponseWriter, r *http.Request) {
+	reviews, err := s.svc.OwnerReviews(r.Context(), actorFrom(r))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, reviews)
+}
+
+func (s *Server) handleReplyReview(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Text string }
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	review, err := s.svc.ReplyReview(r.Context(), actorFrom(r), r.PathValue("id"), in.Text)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, review)
+}
+
 func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
 	started := false
 	err := s.svc.ExportOperationsCSV(r.Context(), actorFrom(r), w, func() {
@@ -761,6 +861,52 @@ func historyParams(r *http.Request) (before int64, limit int) {
 	before, _ = strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
 	limit, _ = strconv.Atoi(r.URL.Query().Get("limit"))
 	return before, limit
+}
+
+func (s *Server) handleActivateNetwork(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Name string }
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	network, err := s.svc.ActivateNetwork(r.Context(), actorFrom(r), in.Name)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, network)
+}
+
+func (s *Server) handleNetworkInvoices(w http.ResponseWriter, r *http.Request) {
+	invoices, err := s.svc.NetworkInvoices(r.Context(), actorFrom(r))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, invoices)
+}
+
+func (s *Server) handleCreateNetworkInvoice(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Period domain.NetworkPeriod }
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	invoice, err := s.svc.CreateNetworkInvoice(r.Context(), actorFrom(r), in.Period)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, invoice)
+}
+
+func (s *Server) handleNetworkInvoicePaid(w http.ResponseWriter, r *http.Request) {
+	invoice, err := s.svc.MarkNetworkInvoicePaid(r.Context(), actorFrom(r), r.PathValue("id"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, invoice)
 }
 
 func (s *Server) handleStartPayment(w http.ResponseWriter, r *http.Request) {

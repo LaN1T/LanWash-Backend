@@ -168,7 +168,8 @@ func TestQuotePreservesOtherReservationsAfterSomeLotsExpire(t *testing.T) {
 
 var day = time.Date(2026, 10, 2, 0, 0, 0, 0, Zone).UnixMilli()
 
-func at(hour int) int64 { return AtHour(day, hour) }
+func at(hour int) int64               { return AtHour(day, hour) }
+func atMinute(hour, minute int) int64 { return at(hour) + int64(minute)*60_000 }
 
 var testWash = Wash{ID: "wash", OwnerID: "network", Posts: 2, Published: true, Open: true}
 var testService = Service{ID: "service", WashID: "wash", Name: "Мойка", Price: 800, DurationMinutes: 70, Enabled: true}
@@ -201,6 +202,50 @@ func TestAvailability(t *testing.T) {
 	}
 	if FreePosts(testWash, one, at(12)) != 2 || FreePosts(testWash, one, at(13)) != 1 || FreePosts(testWash, one, at(15)) != 2 {
 		t.Fatal("free posts")
+	}
+}
+
+func TestQuarterHourSlotsAndOverlaps(t *testing.T) {
+	service := testService
+	service.DurationMinutes = 60
+	services := []Service{service}
+
+	free := AvailableSlots(testWash, services, nil, day, []string{"service"}, at(8))
+	if !slices.Contains(free, atMinute(13, 15)) || !slices.Contains(free, atMinute(21, 0)) || slices.Contains(free, atMinute(21, 15)) {
+		t.Fatalf("quarter-hour grid or closing time is wrong: %v", free)
+	}
+
+	both := []Appointment{booking("one", 1, StatusExpected), booking("two", 2, StatusExpected)}
+	for i := range both {
+		both[i].DurationMinutes = 60
+	}
+	busy := AvailableSlots(testWash, services, both, day, []string{"service"}, at(8))
+	for _, start := range []int64{at(13), atMinute(13, 15), atMinute(13, 30), atMinute(13, 45)} {
+		if slices.Contains(busy, start) {
+			t.Fatalf("overlapping slot %d is available: %v", start, busy)
+		}
+	}
+	if !slices.Contains(busy, at(14)) || !slices.Contains(busy, atMinute(14, 15)) {
+		t.Fatalf("slots after both visits must be available: %v", busy)
+	}
+}
+
+func TestStaggeredVisitsBlockOnlyTheirPosts(t *testing.T) {
+	first := booking("first", 1, StatusExpected)
+	first.DurationMinutes = 60
+	second := booking("second", 2, StatusExpected)
+	second.StartAt = atMinute(13, 15)
+	second.DurationMinutes = 60
+	appointments := []Appointment{first, second}
+
+	if AvailablePost(testWash, appointments, atMinute(13, 15), 60) != 0 {
+		t.Fatal("both posts must be occupied at 13:15")
+	}
+	if AvailablePost(testWash, appointments, at(14), 60) != 1 {
+		t.Fatal("the first post must be available at 14:00 while the second is still occupied")
+	}
+	if AvailablePost(testWash, appointments, atMinute(14, 15), 60) != 1 {
+		t.Fatal("both posts must be available at 14:15")
 	}
 }
 

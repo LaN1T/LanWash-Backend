@@ -175,12 +175,8 @@ func (s *Service) CancelAppointment(ctx context.Context, a *Actor, id string) er
 			return err
 		}
 		if booking.UserID != a.User.ID {
-			ok, err := mayManageWash(ctx, tx, a, booking.WashID)
-			if err != nil {
+			if err := requireScheduleManage(ctx, tx, a, booking.WashID); err != nil {
 				return err
-			}
-			if !ok {
-				return domain.Forbidden("Нет доступа к этой записи")
 			}
 		}
 		var status domain.AppointmentStatus

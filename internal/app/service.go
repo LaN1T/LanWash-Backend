@@ -130,8 +130,10 @@ const (
 			order by p.created_at, p.id limit 1), 0) as subscription_price`
 	employeeCols     = `id, owner_id, wash_id, name, position, active, phone, id as user_id`
 	subscriptionCols = `id, user_id, owner_id, title, remaining_visits, expires_at, plan_id, total_visits, max_visit_total`
+	availabilityCols = `employee_id, day, status, start_minute, end_minute, note, updated_at, updated_by`
 	planCols         = `id, owner_id, title, visits, price, validity_days, max_visit_total, active, created_at`
-	networkCols      = `id, owner_id, name, price, wash_count, created_at, active`
+	networkCols      = `id, owner_id, name, price, wash_count, created_at, active, valid_until, billing_period`
+	invoiceCols      = `id, network_id, owner_id, period, amount, wash_count, status, created_at, paid_at`
 	receiptCols      = `id, user_id, wash_id, amount, created_at, approved,
 		case when photo_media is null then null else 'media:' || photo_media end as photo_path, approved_at, cashback`
 	applicationCols = `id, contact_name, phone, wash_name, address, posts, services,
@@ -244,7 +246,7 @@ func expireLots(ctx context.Context, q db.Q, now int64, userID, ownerID string) 
 func cancelStale(ctx context.Context, q db.Q, now int64, userID, washID string) error {
 	_, err := q.Exec(ctx, `update appointments set status = 'CANCELLED',
 			cancel_reason = case when start_at < $1 then 'EXPIRED' else 'NO_SHOW' end
-		where status = 'EXPECTED' and (start_at < $1 or arrived_at is null and start_at < $2)
+		where status = 'EXPECTED' and (start_at < $1 or arrived_at is null and start_at <= $2)
 			and ($3 = '' or user_id = $3) and ($4 = '' or wash_id = $4)`,
 		domain.StartOfDay(now), now-int64(domain.NoShowMinutes)*60_000, userID, washID)
 	return err

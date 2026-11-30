@@ -319,6 +319,19 @@ func (s *Service) DecideApplication(ctx context.Context, a *Actor, id string, in
 		ownerID, temporary := "", ""
 		if app.ExistingOwnerID != nil {
 			ownerID = *app.ExistingOwnerID
+			var published int
+			if err := tx.QueryRow(ctx, `select count(*)::int from washes where owner_id = $1 and published`, ownerID).Scan(&published); err != nil {
+				return err
+			}
+			if published > 0 {
+				network, err := db.One[domain.WashNetwork](ctx, tx, `select `+networkCols+` from networks where owner_id = $1 and active order by created_at desc limit 1`, ownerID)
+				if err != nil {
+					return err
+				}
+				if network == nil || !network.ActiveAt(now) {
+					return domain.Invalid("Владельцу нужно активировать тариф «Сеть» перед публикацией следующей мойки")
+				}
+			}
 		} else {
 			var taken bool
 			if err := tx.QueryRow(ctx, `select exists(select 1 from users where phone = $1 and role = 'OWNER')`, app.Phone).Scan(&taken); err != nil {

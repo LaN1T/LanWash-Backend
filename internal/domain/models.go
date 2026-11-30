@@ -65,7 +65,10 @@ type Review struct {
 	CreatedAt int64  `json:"createdAt" db:"created_at"`
 	Text      string `json:"text" db:"text"`
 	// UserID приходит только в собственном отзыве клиента: по нему приложение предлагает его изменить.
-	UserID *string `json:"userId" db:"user_id"`
+	UserID    *string `json:"userId" db:"user_id"`
+	ReplyText string  `json:"replyText" db:"reply_text"`
+	ReplyAt   *int64  `json:"replyAt" db:"reply_at"`
+	ReplyBy   string  `json:"replyBy" db:"reply_by"`
 }
 
 type Service struct {
@@ -355,14 +358,41 @@ func ValidatePlan(p SubscriptionPlan) error {
 	return nil
 }
 
+type NetworkPeriod string
+
+const (
+	NetworkTrial   NetworkPeriod = "TRIAL"
+	NetworkMonth   NetworkPeriod = "MONTH"
+	NetworkYear    NetworkPeriod = "YEAR"
+	NetworkOneTime NetworkPeriod = "ONE_TIME"
+)
+
 type WashNetwork struct {
-	ID        string `json:"id" db:"id"`
-	OwnerID   string `json:"ownerId" db:"owner_id"`
-	Name      string `json:"name" db:"name"`
-	Price     int    `json:"price" db:"price"`
-	WashCount int    `json:"washCount" db:"wash_count"`
-	CreatedAt int64  `json:"createdAt" db:"created_at"`
-	Active    bool   `json:"active" db:"active"`
+	ID            string        `json:"id" db:"id"`
+	OwnerID       string        `json:"ownerId" db:"owner_id"`
+	Name          string        `json:"name" db:"name"`
+	Price         int           `json:"price" db:"price"`
+	WashCount     int           `json:"washCount" db:"wash_count"`
+	CreatedAt     int64         `json:"createdAt" db:"created_at"`
+	Active        bool          `json:"active" db:"active"`
+	ValidUntil    int64         `json:"validUntil" db:"valid_until"`
+	BillingPeriod NetworkPeriod `json:"billingPeriod" db:"billing_period"`
+}
+
+func (n WashNetwork) ActiveAt(now int64) bool {
+	return n.Active && (n.ValidUntil == 0 || n.ValidUntil > now)
+}
+
+type NetworkInvoice struct {
+	ID        string        `json:"id" db:"id"`
+	NetworkID string        `json:"networkId" db:"network_id"`
+	OwnerID   string        `json:"ownerId" db:"owner_id"`
+	Period    NetworkPeriod `json:"period" db:"period"`
+	Amount    int           `json:"amount" db:"amount"`
+	WashCount int           `json:"washCount" db:"wash_count"`
+	Status    string        `json:"status" db:"status"`
+	CreatedAt int64         `json:"createdAt" db:"created_at"`
+	PaidAt    *int64        `json:"paidAt" db:"paid_at"`
 }
 
 // Snapshot — данные, видимые текущему пользователю. Совпадает с Kotlin AppSnapshot.
@@ -386,5 +416,22 @@ type Snapshot struct {
 	CurrentUserID    *string            `json:"currentUserId"`
 }
 
-// NetworkPrice — стоимость подключения сети: 1999 ₽ + 999 ₽ за каждую мойку сверх первой.
-func NetworkPrice(washCount int) int { return 1999 + 999*(washCount-1) }
+// NetworkPrice — месячный тариф: 1490 ₽ за первую мойку и 790 ₽ за каждую следующую.
+func NetworkPrice(washCount int) int {
+	if washCount < 1 {
+		washCount = 1
+	}
+	return 1490 + 790*(washCount-1)
+}
+
+// NetworkInvoicePrice — месяц по месячному тарифу, год по цене десяти месяцев.
+func NetworkInvoicePrice(washCount int, period NetworkPeriod) (int, error) {
+	switch period {
+	case NetworkMonth:
+		return NetworkPrice(washCount), nil
+	case NetworkYear:
+		return NetworkPrice(washCount) * 10, nil
+	default:
+		return 0, Invalid("Выберите месячный или годовой период оплаты")
+	}
+}

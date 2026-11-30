@@ -7,18 +7,24 @@ import (
 
 // Порт BookingAvailability.kt, VisitAccounting.kt и AppointmentSelection.kt.
 
+// PostAvailable проверяет конкретный пост на всём интервале записи.
+func PostAvailable(wash Wash, appointments []Appointment, post int, startAt int64, durationMinutes int) bool {
+	if post < 1 || post > wash.Posts {
+		return false
+	}
+	endAt := startAt + int64(durationMinutes)*60_000
+	for _, a := range appointments {
+		if a.WashID == wash.ID && a.Post == post && a.Status != StatusCancelled && startAt < a.EndAt() && a.StartAt < endAt {
+			return false
+		}
+	}
+	return true
+}
+
 // AvailablePost возвращает первый свободный пост на интервал или 0, если все заняты.
 func AvailablePost(wash Wash, appointments []Appointment, startAt int64, durationMinutes int) int {
-	endAt := startAt + int64(durationMinutes)*60_000
 	for post := 1; post <= wash.Posts; post++ {
-		busy := false
-		for _, a := range appointments {
-			if a.WashID == wash.ID && a.Post == post && a.Status != StatusCancelled && startAt < a.EndAt() && a.StartAt < endAt {
-				busy = true
-				break
-			}
-		}
-		if !busy {
+		if PostAvailable(wash, appointments, post, startAt, durationMinutes) {
 			return post
 		}
 	}
@@ -51,7 +57,7 @@ const BookingHorizonDays = 14
 // MaxUpcomingBookings — сколько предстоящих записей может быть у клиента одновременно.
 const MaxUpcomingBookings = 10
 
-// AvailableSlots — начала часовых слотов 8:00–21:00 в день dayMs, где выбранные услуги помещаются до 22:00.
+// AvailableSlots — начала 15-минутных слотов с 8:00 в день dayMs, где выбранные услуги помещаются до 22:00.
 func AvailableSlots(wash Wash, services []Service, appointments []Appointment, dayMs int64, serviceIDs []string, now int64) []int64 {
 	if !wash.Published || !wash.Open {
 		return nil
@@ -66,8 +72,8 @@ func AvailableSlots(wash Wash, services []Service, appointments []Appointment, d
 	}
 	closesAt := AtHour(dayMs, 22)
 	var slots []int64
-	for hour := 8; hour < 22; hour++ {
-		start := AtHour(dayMs, hour)
+	for quarter := 0; quarter < (22-8)*4; quarter++ {
+		start := AtHour(dayMs, 8) + int64(quarter)*15*60_000
 		if start > now && start+int64(duration)*60_000 <= closesAt && AvailablePost(wash, appointments, start, duration) != 0 {
 			slots = append(slots, start)
 		}

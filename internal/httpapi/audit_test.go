@@ -224,7 +224,6 @@ func TestPaymentsDisabled(t *testing.T) {
 		body  map[string]string
 	}{
 		{w.client, map[string]string{"kind": "subscription", "planId": plan.ID}},
-		{w.owner, map[string]string{"kind": "network", "networkName": "Чистые колёса"}},
 	} {
 		code, raw := e.send(http.MethodPost, "/v1/payments", c.token, c.body, nil)
 		if code != http.StatusServiceUnavailable || !strings.Contains(raw, "Оплата пока недоступна") {

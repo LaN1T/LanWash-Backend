@@ -445,7 +445,7 @@ func (s *Service) Reviews(ctx context.Context, a *Actor, washID string) ([]domai
 		viewer = a.User.ID
 	}
 	return db.All[domain.Review](ctx, s.pool, `select id, wash_id, author, rating, created_at, text,
-		case when user_id = $2 then user_id end as user_id from reviews
+		case when user_id = $2 then user_id end as user_id, reply_text, reply_at, reply_by from reviews
 		where wash_id = $1 order by created_at desc limit 200`, washID, viewer)
 }
 
@@ -481,6 +481,51 @@ func (s *Service) SubmitReview(ctx context.Context, a *Actor, washID string, rat
 			returning id`, review.ID, washID, review.Author, rating, now, text, uid).Scan(&review.ID)
 	})
 	return review, err
+}
+
+func (s *Service) OwnerReviews(ctx context.Context, a *Actor) ([]domain.Review, error) {
+	if a == nil {
+		return nil, domain.ErrSignIn
+	}
+	ownerID := ""
+	switch a.User.Role {
+	case domain.RoleOwner:
+		ownerID = a.User.Owner()
+	case domain.RoleAdmin:
+	default:
+		return nil, domain.ErrWrongRole
+	}
+	return db.All[domain.Review](ctx, s.pool, `select id, wash_id, author, rating, created_at, text, null as user_id, reply_text, reply_at, reply_by from reviews
+		where ($1 = '' or wash_id in (select id from washes where owner_id = $1)) order by created_at desc limit 500`, ownerID)
+}
+
+func (s *Service) ReplyReview(ctx context.Context, a *Actor, reviewID, text string) (domain.Review, error) {
+	if a == nil {
+		return domain.Review{}, domain.ErrSignIn
+	}
+	if a.User.Role != domain.RoleOwner && a.User.Role != domain.RoleAdmin {
+		return domain.Review{}, domain.ErrWrongRole
+	}
+	text = domain.Trim(text)
+	if text == "" || domain.Len(text) > 1000 || domain.HasControl(strings.ReplaceAll(text, "\n", "")) {
+		return domain.Review{}, domain.Invalid("Ответ должен быть от 1 до 1000 символов")
+	}
+	var result domain.Review
+	err := s.write(ctx, func(tx pgx.Tx, now int64) error {
+		var washID string
+		if err := tx.QueryRow(ctx, `select wash_id from reviews where id = $1`, reviewID).Scan(&washID); err != nil {
+			return err
+		}
+		if a.User.Role == domain.RoleOwner {
+			if err := requireManage(ctx, tx, a, washID); err != nil {
+				return err
+			}
+		}
+		return tx.QueryRow(ctx, `update reviews set reply_text = $2, reply_at = $3, reply_by = $4 where id = $1
+			returning id, wash_id, author, rating, created_at, text, null as user_id, reply_text, reply_at, reply_by`, reviewID, text, now, a.User.ID).Scan(
+			&result.ID, &result.WashID, &result.Author, &result.Rating, &result.CreatedAt, &result.Text, &result.UserID, &result.ReplyText, &result.ReplyAt, &result.ReplyBy)
+	})
+	return result, err
 }
 
 // ExportOperationsCSV — тот же формат, что и в Android-приложении (exportOperationsCsv).
