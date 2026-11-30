@@ -109,7 +109,7 @@ func (s *Service) write(ctx context.Context, fn func(tx pgx.Tx, now int64) error
 
 // Колонки для сканирования в доменные структуры.
 const (
-	userCols = `id, name, phone, role, owner_id, wash_id, tax_id`
+	userCols = `id, name, phone, role, owner_id, wash_id, tax_id, guest`
 	washCols = `w.id, w.owner_id, w.name, w.address, w.latitude, w.longitude, w.posts,
 		coalesce((select round(avg(r.rating)::numeric, 1)::float8 from reviews r where r.wash_id = w.id), 0) as rating,
 		(select count(*)::int from reviews r where r.wash_id = w.id) as review_count,

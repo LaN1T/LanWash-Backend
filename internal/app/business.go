@@ -431,7 +431,7 @@ func (s *Service) Reviews(ctx context.Context, a *Actor, washID string) ([]domai
 	}
 	if !wash.Published {
 		visible := a != nil && a.User.Role == domain.RoleAdmin
-		if a != nil && !visible {
+		if a != nil && a.User.Role == domain.RoleOwner && !visible {
 			if visible, err = mayManageWash(ctx, s.pool, a, washID); err != nil {
 				return nil, err
 			}

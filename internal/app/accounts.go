@@ -55,7 +55,7 @@ func (s *Service) Register(ctx context.Context, app App, name, phone, password s
 			return err
 		}
 		var taken bool
-		if err := tx.QueryRow(ctx, `select exists(select 1 from users where phone = $1 and role = 'CLIENT')`, normalized).Scan(&taken); err != nil {
+		if err := tx.QueryRow(ctx, `select exists(select 1 from users where phone = $1 and role = 'CLIENT' and not guest)`, normalized).Scan(&taken); err != nil {
 			return err
 		}
 		if taken {
@@ -80,7 +80,7 @@ func (s *Service) Login(ctx context.Context, app App, phone, password, userID st
 	if !app.Valid() {
 		return LoginResult{}, domain.Invalid("Неизвестное приложение")
 	}
-	rows, err := db.All[userRow](ctx, s.pool, `select `+userCols+`, password_hash from users where phone = $1 order by created_at`,
+	rows, err := db.All[userRow](ctx, s.pool, `select `+userCols+`, password_hash from users where phone = $1 and not guest order by created_at`,
 		domain.NormalizePhone(phone))
 	if err != nil {
 		return LoginResult{}, err

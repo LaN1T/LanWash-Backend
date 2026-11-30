@@ -23,33 +23,52 @@ func (s *Service) UploadMedia(ctx context.Context, a *Actor, kind string, r io.R
 	if !mediaKinds[kind] {
 		return "", domain.Invalid("Неизвестный тип файла")
 	}
-	if a == nil && kind == "receipt" {
-		return "", domain.ErrSignIn
-	}
-	if err := s.checkUploadQuota(ctx, a); err != nil {
-		return "", err
+	if kind == "receipt" {
+		if a == nil {
+			return "", domain.ErrSignIn
+		}
+		if a.User.Role != domain.RoleClient {
+			return "", domain.ErrWrongRole
+		}
 	}
 	id := auth.RandomID("media")
-	size, contentType, err := s.media.Save(id, r)
-	if errors.Is(err, media.ErrType) {
-		return "", domain.Invalid("Загрузите фотографию в формате JPEG, PNG или WebP")
-	}
-	if errors.Is(err, media.ErrSize) {
-		return "", domain.Invalid("Фотография больше 10 МБ")
-	}
-	if err != nil {
-		return "", err
-	}
-	var uploader *string
-	if a != nil {
-		uploader = &a.User.ID
-	}
-	if _, err := s.pool.Exec(ctx, `insert into media (id, kind, content_type, size, uploader_id, created_at) values ($1, $2, $3, $4, $5, $6)`,
-		id, kind, contentType, size, uploader, s.Now()); err != nil {
-		s.media.Delete(id)
-		return "", err
-	}
-	return id, nil
+	err := db.Tx(ctx, s.pool, func(tx pgx.Tx) error {
+		lockKey := "media-upload:anonymous"
+		if a != nil {
+			lockKey = userKey(a.User.ID)
+		}
+		if err := db.Lock(ctx, tx, lockKey); err != nil {
+			return err
+		}
+		if err := s.checkUploadQuota(ctx, tx, a, 0); err != nil {
+			return err
+		}
+		size, contentType, err := s.media.Save(id, r)
+		if errors.Is(err, media.ErrType) {
+			return domain.Invalid("Загрузите фотографию в формате JPEG, PNG или WebP")
+		}
+		if errors.Is(err, media.ErrSize) {
+			return domain.Invalid("Фотография больше 10 МБ")
+		}
+		if err != nil {
+			return err
+		}
+		if err := s.checkUploadQuota(ctx, tx, a, size); err != nil {
+			s.media.Delete(id)
+			return err
+		}
+		var uploader *string
+		if a != nil {
+			uploader = &a.User.ID
+		}
+		if _, err := tx.Exec(ctx, `insert into media (id, kind, content_type, size, uploader_id, created_at) values ($1, $2, $3, $4, $5, $6)`,
+			id, kind, contentType, size, uploader, s.Now()); err != nil {
+			s.media.Delete(id)
+			return err
+		}
+		return nil
+	})
+	return id, err
 }
 
 // attachMedia привязывает загруженный файл к объекту. Файл должен быть своим (или анонимным для заявки) и ещё не использованным.
@@ -126,7 +145,7 @@ const (
 var errStorageFull = &domain.Error{Status: 507, Message: "Хранилище фотографий заполнено. Попробуйте позже"}
 
 // checkUploadQuota: место на диске, дневная квота пользователя, общий объём анонимных загрузок.
-func (s *Service) checkUploadQuota(ctx context.Context, a *Actor) error {
+func (s *Service) checkUploadQuota(ctx context.Context, q db.Q, a *Actor, additionalBytes int64) error {
 	if free, share, err := s.media.Free(); err == nil && (free < minFreeDiskBytes || share < minFreeDiskShare) {
 		s.log.Error("media disk almost full", "free_bytes", free, "free_share", share)
 		return errStorageFull
@@ -135,24 +154,24 @@ func (s *Service) checkUploadQuota(ctx context.Context, a *Actor) error {
 	if a != nil {
 		var count int
 		var size, total int64
-		if err := s.pool.QueryRow(ctx, `select count(*) filter (where created_at >= $2)::int,
+		if err := q.QueryRow(ctx, `select count(*) filter (where created_at >= $2)::int,
 			coalesce(sum(size) filter (where created_at >= $2), 0)::bigint, coalesce(sum(size), 0)::bigint
 			from media where uploader_id = $1`, a.User.ID, since).Scan(&count, &size, &total); err != nil {
 			return err
 		}
-		if count >= uploadsPerDay || size >= uploadBytesPerDay {
+		if count >= uploadsPerDay || size >= uploadBytesPerDay || size+additionalBytes > uploadBytesPerDay {
 			return &domain.Error{Status: 429, Message: "Слишком много фотографий за сутки. Попробуйте завтра"}
 		}
-		if total >= uploadBytesTotal {
+		if total >= uploadBytesTotal || total+additionalBytes > uploadBytesTotal {
 			return &domain.Error{Status: 429, Message: "Достигнут предел хранения фотографий. Напишите в поддержку"}
 		}
 		return nil
 	}
 	var pending int64
-	if err := s.pool.QueryRow(ctx, `select coalesce(sum(size), 0)::bigint from media where uploader_id is null and not attached`).Scan(&pending); err != nil {
+	if err := q.QueryRow(ctx, `select coalesce(sum(size), 0)::bigint from media where uploader_id is null and not attached`).Scan(&pending); err != nil {
 		return err
 	}
-	if pending >= anonymousPoolBytes {
+	if pending >= anonymousPoolBytes || pending+additionalBytes > anonymousPoolBytes {
 		return &domain.Error{Status: 429, Message: "Сервер занят. Попробуйте отправить заявку позже"}
 	}
 	return nil

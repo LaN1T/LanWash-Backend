@@ -27,6 +27,7 @@ type User struct {
 	OwnerID *string `json:"ownerId" db:"owner_id"`
 	WashID  *string `json:"washId" db:"wash_id"`
 	TaxID   string  `json:"taxId" db:"tax_id"`
+	Guest   bool    `json:"guest" db:"guest"`
 }
 
 // Owner возвращает id сети владельца: для владельца — его ownerId или собственный id.

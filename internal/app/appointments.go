@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -50,17 +51,30 @@ func availableBalance(ctx context.Context, q db.Q, userID, ownerID, excludeID st
 	return lots, reserved, err
 }
 
+func washOwnerID(ctx context.Context, q db.Q, washID string) (string, error) {
+	var ownerID string
+	err := q.QueryRow(ctx, `select owner_id from washes where id = $1`, washID).Scan(&ownerID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", domain.NotFound("Мойка не найдена")
+	}
+	return ownerID, err
+}
+
 func (s *Service) CreateAppointment(ctx context.Context, a *Actor, in CreateAppointmentInput) (domain.Appointment, error) {
 	if err := requireRole(a, domain.RoleClient); err != nil {
 		return domain.Appointment{}, err
 	}
 	var booking domain.Appointment
 	err := s.write(ctx, func(tx pgx.Tx, now int64) error {
-		wash, err := getWash(ctx, tx, in.WashID)
+		ownerID, err := washOwnerID(ctx, tx, in.WashID)
 		if err != nil {
 			return err
 		}
-		if err := db.Lock(ctx, tx, ownerKey(wash.OwnerID), userKey(a.User.ID)); err != nil {
+		if err := db.Lock(ctx, tx, ownerKey(ownerID), userKey(a.User.ID)); err != nil {
+			return err
+		}
+		wash, err := getWash(ctx, tx, in.WashID)
+		if err != nil {
 			return err
 		}
 		// Неявки освобождают посты и время клиента до того, как считаются свободные слоты и пересечения.

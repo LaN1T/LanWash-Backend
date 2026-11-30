@@ -39,6 +39,9 @@ func (s *Service) ActivateNetwork(ctx context.Context, a *Actor, name string) (d
 		if existing != nil && existing.ActiveAt(now) {
 			return domain.Invalid("Сеть уже активна")
 		}
+		if existing != nil {
+			return domain.Invalid("Пробный период уже был использован. Продлите сеть по счёту")
+		}
 		validUntil := now + 30*domain.DayMillis
 		price := domain.NetworkPrice(count)
 		if existing == nil {
@@ -71,7 +74,7 @@ func (s *Service) CreateNetworkInvoice(ctx context.Context, a *Actor, period dom
 		if err != nil {
 			return err
 		}
-		if network == nil || !network.ActiveAt(now) {
+		if network == nil {
 			return domain.Invalid("Сначала активируйте бесплатные 30 дней сети")
 		}
 		var count int
@@ -91,6 +94,12 @@ func (s *Service) CreateNetworkInvoice(ctx context.Context, a *Actor, period dom
 			return err
 		}
 		if existing != nil {
+			if existing.Amount != amount || existing.WashCount != count {
+				if err := tx.QueryRow(ctx, `update network_invoices set amount = $2, wash_count = $3 where id = $1 returning id`, existing.ID, amount, count).Scan(new(string)); err != nil {
+					return err
+				}
+				existing.Amount, existing.WashCount = amount, count
+			}
 			result = *existing
 			return nil
 		}
@@ -136,6 +145,9 @@ func (s *Service) MarkNetworkInvoicePaid(ctx context.Context, a *Actor, invoiceI
 			result = *invoice
 			return nil
 		}
+		if invoice.Status != "REQUESTED" {
+			return domain.Invalid("Счёт уже обработан")
+		}
 		if err := db.Lock(ctx, tx, ownerKey(invoice.OwnerID)); err != nil {
 			return err
 		}
@@ -145,6 +157,17 @@ func (s *Service) MarkNetworkInvoicePaid(ctx context.Context, a *Actor, invoiceI
 		}
 		if network == nil {
 			return domain.NotFound("Сеть не найдена")
+		}
+		var published int
+		if err := tx.QueryRow(ctx, `select count(*)::int from washes where owner_id = $1 and published`, invoice.OwnerID).Scan(&published); err != nil {
+			return err
+		}
+		expected, err := domain.NetworkInvoicePrice(published, invoice.Period)
+		if err != nil {
+			return err
+		}
+		if invoice.WashCount != published || invoice.Amount != expected {
+			return domain.Invalid("Состав сети или цена изменились. Сформируйте актуальный счёт")
 		}
 		months := 1
 		if invoice.Period == domain.NetworkYear {

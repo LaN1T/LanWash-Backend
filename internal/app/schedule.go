@@ -109,7 +109,7 @@ func (s *Service) ScheduleClient(ctx context.Context, a *Actor, washID, phone st
 		if !domain.IsValidPhone(phone) {
 			return domain.Invalid("Введите полный номер телефона клиента")
 		}
-		user, err := db.One[domain.User](ctx, s.pool, `select `+userCols+` from users where phone = $1 and role = 'CLIENT'`, domain.NormalizePhone(phone))
+		user, err := db.One[domain.User](ctx, s.pool, `select `+userCols+` from users where phone = $1 and role = 'CLIENT' and not guest`, domain.NormalizePhone(phone))
 		if err != nil {
 			return err
 		}
@@ -120,6 +120,85 @@ func (s *Service) ScheduleClient(ctx context.Context, a *Actor, washID, phone st
 		}
 		return load(ctx, s.pool, &result.Cars, `select `+carCols+` from cars where user_id = $1 order by is_default desc, created_at`, user.ID)
 	}()
+	return result, err
+}
+
+type ManagedClientInput struct {
+	Name   string `json:"name"`
+	Phone  string `json:"phone"`
+	Brand  string `json:"brand"`
+	Model  string `json:"model"`
+	Plate  string `json:"plate"`
+	Region string `json:"region"`
+}
+
+type ManagedClientResponse struct {
+	User domain.User  `json:"user"`
+	Cars []domain.Car `json:"cars"`
+}
+
+func (s *Service) CreateManagedClient(ctx context.Context, a *Actor, washID string, in ManagedClientInput) (ManagedClientResponse, error) {
+	var result ManagedClientResponse
+	name := domain.Trim(in.Name)
+	if err := validName(name); err != nil {
+		return result, err
+	}
+	if !domain.IsValidPhone(in.Phone) {
+		return result, domain.Invalid("Введите полный номер телефона клиента")
+	}
+	car, err := validatedCar(in.Brand, in.Model, in.Plate, in.Region)
+	if err != nil {
+		return result, err
+	}
+	phone := domain.NormalizePhone(in.Phone)
+	user := domain.User{ID: auth.RandomID("user"), Name: name, Phone: phone, Role: domain.RoleClient, Guest: true}
+	car.ID = auth.RandomID("car")
+	car.UserID = user.ID
+	car.IsDefault = true
+	err = s.write(ctx, func(tx pgx.Tx, now int64) error {
+		if _, err := getWash(ctx, tx, washID); err != nil {
+			return err
+		}
+		if err := requireScheduleManage(ctx, tx, a, washID); err != nil {
+			return err
+		}
+		if err := db.Lock(ctx, tx, phoneKey(phone)); err != nil {
+			return err
+		}
+		var taken bool
+		if err := tx.QueryRow(ctx, `select exists(select 1 from users where phone = $1 and role = 'CLIENT' and not guest)`, phone).Scan(&taken); err != nil {
+			return err
+		}
+		if taken {
+			return domain.Invalid("Клиент с таким телефоном уже зарегистрирован. Найдите его ещё раз")
+		}
+		existing, err := db.One[domain.User](ctx, tx, `select `+userCols+` from users where phone = $1 and role = 'CLIENT' and guest order by created_at limit 1`, phone)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			cars := []domain.Car{}
+			if err := load(ctx, tx, &cars, `select `+carCols+` from cars where user_id = $1 order by is_default desc, created_at`, existing.ID); err != nil {
+				return err
+			}
+			result = ManagedClientResponse{User: *existing, Cars: cars}
+			return nil
+		}
+		hash, err := auth.HashPassword(auth.RandomID("guest"))
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `insert into users (id, name, phone, role, guest, password_hash, created_at) values ($1, $2, $3, 'CLIENT', true, $4, $5)`,
+			user.ID, user.Name, user.Phone, hash, now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `insert into cars (id, user_id, brand, model, plate, region, is_default, created_at)
+			values ($1, $2, $3, $4, $5, $6, true, $7)`, car.ID, car.UserID, car.Brand, car.Model, car.Plate, car.Region, now); err != nil {
+			return err
+		}
+		result = ManagedClientResponse{User: user, Cars: []domain.Car{car}}
+		return nil
+	})
 	return result, err
 }
 
@@ -211,11 +290,8 @@ type ManagedAppointmentInput struct {
 func (s *Service) CreateManagedAppointment(ctx context.Context, a *Actor, in ManagedAppointmentInput) (domain.Appointment, error) {
 	var booking domain.Appointment
 	err := s.write(ctx, func(tx pgx.Tx, now int64) error {
-		wash, err := getWash(ctx, tx, in.WashID)
+		ownerID, err := washOwnerID(ctx, tx, in.WashID)
 		if err != nil {
-			return err
-		}
-		if err := requireScheduleManage(ctx, tx, a, wash.ID); err != nil {
 			return err
 		}
 		client, err := db.One[domain.User](ctx, tx, `select `+userCols+` from users where id = $1 and role = 'CLIENT'`, in.ClientID)
@@ -225,7 +301,14 @@ func (s *Service) CreateManagedAppointment(ctx context.Context, a *Actor, in Man
 		if client == nil {
 			return domain.Invalid("Выберите зарегистрированного клиента")
 		}
-		if err := db.Lock(ctx, tx, ownerKey(wash.OwnerID), userKey(client.ID)); err != nil {
+		if err := db.Lock(ctx, tx, ownerKey(ownerID), userKey(client.ID)); err != nil {
+			return err
+		}
+		wash, err := getWash(ctx, tx, in.WashID)
+		if err != nil {
+			return err
+		}
+		if err := requireScheduleManage(ctx, tx, a, wash.ID); err != nil {
 			return err
 		}
 		if err := cancelStale(ctx, tx, now, client.ID, ""); err != nil {
@@ -327,14 +410,18 @@ func (s *Service) RescheduleAppointment(ctx context.Context, a *Actor, id string
 		if err != nil {
 			return err
 		}
+		ownerID, err := washOwnerID(ctx, tx, booking.WashID)
+		if err != nil {
+			return err
+		}
+		if err := db.Lock(ctx, tx, ownerKey(ownerID), userKey(booking.UserID)); err != nil {
+			return err
+		}
 		wash, err := getWash(ctx, tx, booking.WashID)
 		if err != nil {
 			return err
 		}
 		if err := requireScheduleManage(ctx, tx, a, wash.ID); err != nil {
-			return err
-		}
-		if err := db.Lock(ctx, tx, ownerKey(wash.OwnerID), userKey(booking.UserID)); err != nil {
 			return err
 		}
 		if err := cancelStale(ctx, tx, now, "", wash.ID); err != nil {

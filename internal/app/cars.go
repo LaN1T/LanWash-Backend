@@ -14,23 +14,19 @@ func (s *Service) AddCar(ctx context.Context, a *Actor, brand, model, plate, reg
 	if err := requireRole(a, domain.RoleClient); err != nil {
 		return domain.Car{}, err
 	}
-	brand, model = domain.Trim(brand), domain.Trim(model)
-	if domain.Len(brand) < 2 || domain.Len(brand) > 50 || domain.Len(model) < 2 || domain.Len(model) > 50 ||
-		domain.HasControl(brand) || domain.HasControl(model) {
-		return domain.Car{}, domain.Invalid("Введите марку и модель от 2 до 50 символов")
+	car, err := validatedCar(brand, model, plate, region)
+	if err != nil {
+		return domain.Car{}, err
 	}
-	normalized := domain.NormalizePlate(plate)
-	if !domain.IsValidPlate(normalized) || !domain.IsValidRegion(region) {
-		return domain.Car{}, domain.Invalid("Введите номер в формате А000АА и действующий код региона РФ")
-	}
-	car := domain.Car{ID: auth.RandomID("car"), UserID: a.User.ID, Brand: brand, Model: model, Plate: normalized, Region: region}
-	err := s.write(ctx, func(tx pgx.Tx, now int64) error {
+	car.ID = auth.RandomID("car")
+	car.UserID = a.User.ID
+	err = s.write(ctx, func(tx pgx.Tx, now int64) error {
 		if err := db.Lock(ctx, tx, userKey(a.User.ID)); err != nil {
 			return err
 		}
 		var duplicate, hasCars bool
 		if err := tx.QueryRow(ctx, `select exists(select 1 from cars where user_id = $1 and plate = $2 and region = $3),
-			exists(select 1 from cars where user_id = $1)`, a.User.ID, normalized, region).Scan(&duplicate, &hasCars); err != nil {
+			exists(select 1 from cars where user_id = $1)`, a.User.ID, car.Plate, car.Region).Scan(&duplicate, &hasCars); err != nil {
 			return err
 		}
 		if duplicate {
@@ -42,6 +38,19 @@ func (s *Service) AddCar(ctx context.Context, a *Actor, brand, model, plate, reg
 		return err
 	})
 	return car, err
+}
+
+func validatedCar(brand, model, plate, region string) (domain.Car, error) {
+	brand, model = domain.Trim(brand), domain.Trim(model)
+	if domain.Len(brand) < 2 || domain.Len(brand) > 50 || domain.Len(model) < 2 || domain.Len(model) > 50 ||
+		domain.HasControl(brand) || domain.HasControl(model) {
+		return domain.Car{}, domain.Invalid("Введите марку и модель от 2 до 50 символов")
+	}
+	normalized := domain.NormalizePlate(plate)
+	if !domain.IsValidPlate(normalized) || !domain.IsValidRegion(region) {
+		return domain.Car{}, domain.Invalid("Введите номер в формате А000АА и действующий код региона РФ")
+	}
+	return domain.Car{Brand: brand, Model: model, Plate: normalized, Region: region}, nil
 }
 
 func (s *Service) SetDefaultCar(ctx context.Context, a *Actor, id string) error {

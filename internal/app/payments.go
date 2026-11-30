@@ -216,7 +216,7 @@ func (s *Service) ApplyPayment(ctx context.Context, id string, status payments.S
 		if p == nil {
 			return domain.NotFound("Платёж не найден")
 		}
-		if p.Status != string(payments.Pending) {
+		if p.Status != string(payments.Pending) && !(p.Status == string(payments.Canceled) && status == payments.Succeeded) {
 			return nil
 		}
 		var resultID *string

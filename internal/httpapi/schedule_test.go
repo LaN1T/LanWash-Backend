@@ -136,3 +136,53 @@ func TestScheduleRolesAvailabilityAndOverlaps(t *testing.T) {
 		t.Fatalf("13:45–14:45 overlaps the moved visit on the first post, so the second must be assigned: %+v", quarter)
 	}
 }
+
+func TestManagedClientCreationAndAutomaticPost(t *testing.T) {
+	e := setup(t, testGateway)
+	w := e.onboard()
+	phone := "+79000000099"
+	input := map[string]any{"name": "Новый Клиент", "phone": phone, "brand": "Kia", "model": "Rio", "plate": "A000AA", "region": "77"}
+	var created app.ManagedClientResponse
+	e.must(http.MethodPost, "/v1/washes/"+w.washID+"/clients", w.employee, input, &created)
+	if created.User.Name != "Новый Клиент" || created.User.Role != domain.RoleClient || !created.User.Guest || len(created.Cars) != 1 || !created.Cars[0].IsDefault {
+		t.Fatalf("managed client: %+v", created)
+	}
+	var found app.ScheduleClientResponse
+	e.must(http.MethodGet, "/v1/washes/"+w.washID+"/clients?phone=%2B79000000099", w.owner, nil, &found)
+	if found.User != nil {
+		t.Fatalf("guest must not be offered as a registered account: %+v", found)
+	}
+	var repeated app.ManagedClientResponse
+	e.must(http.MethodPost, "/v1/washes/"+w.washID+"/clients", w.employee, input, &repeated)
+	if repeated.User.ID != created.User.ID {
+		t.Fatalf("repeat must reuse guest: %+v", repeated)
+	}
+	var registration app.LoginResult
+	e.must(http.MethodPost, "/v1/auth/register", "", map[string]string{"app": "client", "name": "Новый Клиент", "phone": phone, "password": "Client2026pass"}, &registration)
+	clientToken := registration.Token
+	if clientToken == "" {
+		t.Fatal("guest cannot self-register")
+	}
+	startAt := domain.AtHour(start, 13) + 15*60_000
+	var first domain.Appointment
+	e.must(http.MethodPost, "/v1/washes/"+w.washID+"/appointments", w.employee, map[string]any{
+		"clientId": created.User.ID, "carId": created.Cars[0].ID, "serviceIds": []string{w.baseService}, "startAt": startAt, "post": 0,
+	}, &first)
+	if first.Post != 1 {
+		t.Fatalf("first automatic post: %+v", first)
+	}
+	var second domain.Appointment
+	e.must(http.MethodPost, "/v1/washes/"+w.washID+"/appointments", w.owner, map[string]any{
+		"clientId": *e.snapshot(w.client).CurrentUserID, "carId": w.carID, "serviceIds": []string{w.baseService}, "startAt": startAt, "post": 0,
+	}, &second)
+	if second.Post != 2 {
+		t.Fatalf("second automatic post: %+v", second)
+	}
+	if code := e.call(http.MethodPost, "/v1/washes/"+w.washID+"/clients", clientToken, input, nil); code != http.StatusForbidden {
+		t.Fatalf("client created a managed client: HTTP %d", code)
+	}
+	invalid := map[string]any{"name": "Новый Клиент", "phone": "+79000000098", "brand": "Kia", "model": "Rio", "plate": "bad", "region": "77"}
+	if code := e.call(http.MethodPost, "/v1/washes/"+w.washID+"/clients", w.owner, invalid, nil); code != http.StatusBadRequest {
+		t.Fatalf("invalid car accepted: HTTP %d", code)
+	}
+}

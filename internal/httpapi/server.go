@@ -81,6 +81,7 @@ func New(svc *app.Service, cfg Config, log *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /v1/appointments", s.auth(s.limitUser(s.bookings, s.handleCreateAppointment)))
 	mux.HandleFunc("GET /v1/washes/{id}/schedule", s.auth(s.handleSchedule))
 	mux.HandleFunc("GET /v1/washes/{id}/clients", s.auth(s.limitUser(s.bookings, s.handleScheduleClient)))
+	mux.HandleFunc("POST /v1/washes/{id}/clients", s.auth(s.limitUser(s.bookings, s.handleCreateManagedClient)))
 	mux.HandleFunc("POST /v1/washes/{id}/appointments", s.auth(s.limitUser(s.bookings, s.handleCreateManagedAppointment)))
 	mux.HandleFunc("PATCH /v1/appointments/{id}/time", s.auth(s.limitUser(s.bookings, s.handleRescheduleAppointment)))
 	mux.HandleFunc("POST /v1/appointments/{id}/cancel", s.auth(s.handleCancelAppointment))
@@ -359,6 +360,20 @@ func (s *Server) handleScheduleClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, client)
+}
+
+func (s *Server) handleCreateManagedClient(w http.ResponseWriter, r *http.Request) {
+	var in app.ManagedClientInput
+	if err := decode(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	client, err := s.svc.CreateManagedClient(r.Context(), actorFrom(r), r.PathValue("id"), in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, client)
 }
 
 func (s *Server) handleCreateManagedAppointment(w http.ResponseWriter, r *http.Request) {
