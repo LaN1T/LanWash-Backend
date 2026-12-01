@@ -198,7 +198,7 @@ func (e *env) onboard() world {
 	logo := e.upload("logo", "")
 	var application domain.WashApplication
 	e.must(http.MethodPost, "/v1/wash-applications", "", map[string]any{
-		"contactName": "Пётр Владелец", "phone": "8 (900) 000-00-02", "washName": "Чистый кузов", "address": "Москва, ул. Тестовая, 1",
+		"contactName": "Пётр Владелец", "phone": "8 (900) 000-00-02", "contactPhone": "8 (900) 000-00-22", "washName": "Чистый кузов", "address": "Москва, ул. Тестовая, 1",
 		"posts": 2, "logoMediaId": logo, "services": []map[string]any{
 			{"name": "Комплексная", "price": 700, "durationMinutes": 60},
 			{"name": "Чернение шин", "price": 200, "extra": true},

@@ -17,6 +17,7 @@ import (
 type ApplicationInput struct {
 	ContactName   string                          `json:"contactName"`
 	Phone         string                          `json:"phone"`
+	ContactPhone  string                          `json:"contactPhone"`
 	WashName      string                          `json:"washName"`
 	Address       string                          `json:"address"`
 	Posts         int                             `json:"posts"`
@@ -72,6 +73,12 @@ func (s *Service) SubmitApplication(ctx context.Context, a *Actor, in Applicatio
 	}
 	app := domain.WashApplication{ID: auth.RandomID("wash-application"), WashName: washName, Address: address, Posts: in.Posts,
 		Services: services, Status: domain.ApplicationPending, Description: description, PhotoPaths: []string{}}
+	if contactPhone := domain.Trim(in.ContactPhone); contactPhone != "" {
+		if !domain.IsValidPhone(contactPhone) {
+			return domain.WashApplication{}, domain.Invalid("Введите российский номер телефона мойки")
+		}
+		app.ContactPhone = domain.NormalizePhone(contactPhone)
+	}
 	// claimToken отдаётся только в этом ответе; в базе — его хэш. По нему заявитель один раз получит временный пароль.
 	claimToken, claimHash, err := auth.NewToken()
 	if err != nil {
@@ -121,10 +128,10 @@ func (s *Service) SubmitApplication(ctx context.Context, a *Actor, in Applicatio
 			app.PhotoPaths = append(app.PhotoPaths, "media:"+id)
 		}
 		app.CreatedAt = now
-		_, err = tx.Exec(ctx, `insert into wash_applications (id, applicant_id, contact_name, phone, wash_name, address, posts, services,
+		_, err = tx.Exec(ctx, `insert into wash_applications (id, applicant_id, contact_name, phone, contact_phone, wash_name, address, posts, services,
 			logo_media, photo_media, status, created_at, existing_owner_id, description, cover_media, claim_hash)
-			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'PENDING', $11, $12, $13, $14, $15)`,
-			app.ID, applicant, app.ContactName, app.Phone, app.WashName, app.Address, app.Posts, app.Services,
+			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'PENDING', $12, $13, $14, $15, $16)`,
+			app.ID, applicant, app.ContactName, app.Phone, app.ContactPhone, app.WashName, app.Address, app.Posts, app.Services,
 			in.LogoMediaID, photos, now, app.ExistingOwnerID, app.Description, in.CoverMediaID, claimHash)
 		return err
 	})
@@ -359,9 +366,9 @@ func (s *Service) DecideApplication(ctx context.Context, a *Actor, id string, in
 			return strPtr(strings.TrimPrefix(*path, "media:"))
 		}
 		if _, err := tx.Exec(ctx, `insert into washes (id, owner_id, name, address, latitude, longitude, posts, published, logo_media,
-			description, cover_media, created_at) values ($1, $2, $3, $4, $5, $6, $7, true, $8, $9, $10, $11)`,
+			description, cover_media, contact_phone, created_at) values ($1, $2, $3, $4, $5, $6, $7, true, $8, $9, $10, $11, $12)`,
 			washID, ownerID, app.WashName, app.Address, *in.Latitude, *in.Longitude, app.Posts, mediaID(app.LogoPath),
-			app.Description, mediaID(app.CoverPath), now); err != nil {
+			app.Description, mediaID(app.CoverPath), app.ContactPhone, now); err != nil {
 			return err
 		}
 		for i, svc := range app.Services {

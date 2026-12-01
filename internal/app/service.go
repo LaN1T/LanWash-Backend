@@ -113,7 +113,7 @@ const (
 	washCols = `w.id, w.owner_id, w.name, w.address, w.latitude, w.longitude, w.posts,
 		coalesce((select round(avg(r.rating)::numeric, 1)::float8 from reviews r where r.wash_id = w.id), 0) as rating,
 		(select count(*)::int from reviews r where r.wash_id = w.id) as review_count,
-		w.hours, w.published, w.open,
+		w.hours, w.contact_phone, w.published, w.open,
 		case when w.logo_media is null then null else 'media:' || w.logo_media end as logo_path,
 		w.description,
 		case when w.cover_media is null then null else 'media:' || w.cover_media end as cover_path`
@@ -136,7 +136,7 @@ const (
 	invoiceCols      = `id, network_id, owner_id, period, amount, wash_count, status, created_at, paid_at`
 	receiptCols      = `id, user_id, wash_id, amount, created_at, approved,
 		case when photo_media is null then null else 'media:' || photo_media end as photo_path, approved_at, cashback`
-	applicationCols = `id, contact_name, phone, wash_name, address, posts, services,
+	applicationCols = `id, contact_name, phone, contact_phone, wash_name, address, posts, services,
 		case when logo_media is null then null else 'media:' || logo_media end as logo_path,
 		array(select 'media:' || p from unnest(photo_media) p) as photo_paths,
 		status, rejection_reason, created_at, latitude, longitude, wash_id, existing_owner_id, temporary_password,

@@ -39,23 +39,24 @@ func (u User) Owner() string {
 }
 
 type Wash struct {
-	ID          string  `json:"id" db:"id"`
-	OwnerID     string  `json:"ownerId" db:"owner_id"`
-	Name        string  `json:"name" db:"name"`
-	Address     string  `json:"address" db:"address"`
-	Latitude    float64 `json:"latitude" db:"latitude"`
-	Longitude   float64 `json:"longitude" db:"longitude"`
-	Posts       int     `json:"posts" db:"posts"`
-	FreePosts   int     `json:"freePosts" db:"-"`
-	Rating      float64 `json:"rating" db:"rating"`
-	ReviewCount int     `json:"reviewCount" db:"review_count"`
-	DistanceKm  float64 `json:"distanceKm" db:"-"`
-	Hours       string  `json:"hours" db:"hours"`
-	Published   bool    `json:"published" db:"published"`
-	Open        bool    `json:"open" db:"open"`
-	LogoPath    *string `json:"logoPath" db:"logo_path"`
-	Description string  `json:"description" db:"description"`
-	CoverPath   *string `json:"coverPath" db:"cover_path"`
+	ID           string  `json:"id" db:"id"`
+	OwnerID      string  `json:"ownerId" db:"owner_id"`
+	Name         string  `json:"name" db:"name"`
+	Address      string  `json:"address" db:"address"`
+	Latitude     float64 `json:"latitude" db:"latitude"`
+	Longitude    float64 `json:"longitude" db:"longitude"`
+	Posts        int     `json:"posts" db:"posts"`
+	FreePosts    int     `json:"freePosts" db:"-"`
+	Rating       float64 `json:"rating" db:"rating"`
+	ReviewCount  int     `json:"reviewCount" db:"review_count"`
+	DistanceKm   float64 `json:"distanceKm" db:"-"`
+	Hours        string  `json:"hours" db:"hours"`
+	ContactPhone string  `json:"contactPhone" db:"contact_phone"`
+	Published    bool    `json:"published" db:"published"`
+	Open         bool    `json:"open" db:"open"`
+	LogoPath     *string `json:"logoPath" db:"logo_path"`
+	Description  string  `json:"description" db:"description"`
+	CoverPath    *string `json:"coverPath" db:"cover_path"`
 }
 
 type Review struct {
@@ -253,6 +254,7 @@ type WashApplication struct {
 	ID              string                   `json:"id" db:"id"`
 	ContactName     string                   `json:"contactName" db:"contact_name"`
 	Phone           string                   `json:"phone" db:"phone"`
+	ContactPhone    string                   `json:"contactPhone" db:"contact_phone"`
 	WashName        string                   `json:"washName" db:"wash_name"`
 	Address         string                   `json:"address" db:"address"`
 	Posts           int                      `json:"posts" db:"posts"`
